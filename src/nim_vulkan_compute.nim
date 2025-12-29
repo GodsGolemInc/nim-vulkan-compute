@@ -12,6 +12,7 @@ import nim_vulkan_compute/pipeline
 import nim_vulkan_compute/descriptor
 import nim_vulkan_compute/command
 import nim_vulkan_compute/sync
+import nim_vulkan_compute/queue
 
 export types
 export vulkan
@@ -23,3 +24,4 @@ export pipeline
 export descriptor
 export command
 export sync
+export queue

@@ -199,12 +199,14 @@ const
   VK_PIPELINE_NULL* = VkPipeline(0)
   VK_FENCE_NULL* = VkFence(0)
   VK_SEMAPHORE_NULL* = VkSemaphore(0)
+  VK_QUEUE_NULL* = VkQueue(nil)
   VK_COMMAND_POOL_NULL* = VkCommandPool(0)
   VK_COMMAND_BUFFER_NULL* = VkCommandBuffer(nil)
 
 # Equality operators
 proc `==`*(a, b: VkInstance): bool = cast[pointer](a) == cast[pointer](b)
 proc `==`*(a, b: VkDevice): bool = cast[pointer](a) == cast[pointer](b)
+proc `==`*(a, b: VkQueue): bool = cast[pointer](a) == cast[pointer](b)
 proc `==`*(a, b: VkBuffer): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkPipeline): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkFence): bool = uint64(a) == uint64(b)

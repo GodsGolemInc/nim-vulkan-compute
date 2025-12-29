@@ -17,6 +17,7 @@ when defined(testWithVulkan):
   import ../src/nim_vulkan_compute/descriptor
   import ../src/nim_vulkan_compute/command
   import ../src/nim_vulkan_compute/sync
+  import ../src/nim_vulkan_compute/queue
   const vulkanAvailable = true
 else:
   const vulkanAvailable = false
@@ -532,7 +533,76 @@ when vulkanAvailable:
     test "VK_MAX_TIMEOUT constant":
       check VK_MAX_TIMEOUT == high(uint64)
 
+  suite "Queue Management":
+    test "VK_QUEUE_NULL constant":
+      check VK_QUEUE_NULL == VkQueue(nil)
+
+    test "VkcQueue string representation":
+      var queue = VkcQueue(
+        handle: VK_QUEUE_NULL,
+        device: VK_DEVICE_NULL,
+        familyIndex: 0,
+        queueIndex: 0
+      )
+      let s = $queue
+      check "VkcQueue" in s
+      check "family=0" in s
+
+    test "VkcQueue isValid":
+      var queue = VkcQueue(
+        handle: VK_QUEUE_NULL,
+        device: VK_DEVICE_NULL,
+        familyIndex: 0,
+        queueIndex: 0
+      )
+      check queue.isValid == false
+
+    test "VkcSubmitInfo string representation":
+      var info = VkcSubmitInfo(
+        waitSemaphores: @[],
+        waitStageMasks: @[],
+        commandBuffers: @[],
+        signalSemaphores: @[]
+      )
+      let s = $info
+      check "VkcSubmitInfo" in s
+      check "cmds=0" in s
+
+    test "VkcSubmitInfo creation":
+      var cmdBuffer = VkcCommandBuffer(
+        handle: VK_COMMAND_BUFFER_NULL,
+        pool: nil,
+        level: cblPrimary,
+        recording: false
+      )
+      var info = VkcSubmitInfo(
+        waitSemaphores: @[],
+        waitStageMasks: @[],
+        commandBuffers: @[cmdBuffer],
+        signalSemaphores: @[]
+      )
+      check info.commandBuffers.len == 1
+
+  suite "FFI Queue Bindings":
+    test "vkGetDeviceQueue proc exists":
+      when declared(vkGetDeviceQueue):
+        check true
+      else:
+        check false
+
+    test "vkQueueSubmit proc exists":
+      when declared(vkQueueSubmit):
+        check true
+      else:
+        check false
+
+    test "vkQueueWaitIdle proc exists":
+      when declared(vkQueueWaitIdle):
+        check true
+      else:
+        check false
+
 when vulkanAvailable:
-  echo "nim-vulkan-compute v0.0.7 - All tests passed! (with Vulkan)"
+  echo "nim-vulkan-compute v0.0.8 - All tests passed! (with Vulkan)"
 else:
-  echo "nim-vulkan-compute v0.0.7 - All tests passed! (Vulkan tests skipped)"
+  echo "nim-vulkan-compute v0.0.8 - All tests passed! (Vulkan tests skipped)"
