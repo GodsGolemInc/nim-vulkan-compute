@@ -3,7 +3,23 @@
 ## Vulkan compute backend for Nim ML framework (SPIR-V).
 
 import nim_vulkan_compute/ffi/types
+import nim_vulkan_compute/ffi/vulkan
 import nim_vulkan_compute/errors
+import nim_vulkan_compute/device
+import nim_vulkan_compute/buffer
+import nim_vulkan_compute/shader
+import nim_vulkan_compute/pipeline
+import nim_vulkan_compute/descriptor
+import nim_vulkan_compute/command
+import nim_vulkan_compute/sync
 
 export types
+export vulkan
 export errors
+export device
+export buffer
+export shader
+export pipeline
+export descriptor
+export command
+export sync

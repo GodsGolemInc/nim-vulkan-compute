@@ -198,6 +198,9 @@ const
   VK_BUFFER_NULL* = VkBuffer(0)
   VK_PIPELINE_NULL* = VkPipeline(0)
   VK_FENCE_NULL* = VkFence(0)
+  VK_SEMAPHORE_NULL* = VkSemaphore(0)
+  VK_COMMAND_POOL_NULL* = VkCommandPool(0)
+  VK_COMMAND_BUFFER_NULL* = VkCommandBuffer(nil)
 
 # Equality operators
 proc `==`*(a, b: VkInstance): bool = cast[pointer](a) == cast[pointer](b)
@@ -205,6 +208,9 @@ proc `==`*(a, b: VkDevice): bool = cast[pointer](a) == cast[pointer](b)
 proc `==`*(a, b: VkBuffer): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkPipeline): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkFence): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkSemaphore): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkCommandPool): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkCommandBuffer): bool = cast[pointer](a) == cast[pointer](b)
 
 # String representation
 proc `$`*(r: VkResult): string =

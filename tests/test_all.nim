@@ -1,8 +1,25 @@
 ## nim-vulkan-compute Test Suite
+##
+## Run: nim c -r tests/test_all.nim
+## Use -d:testWithVulkan for tests requiring Vulkan hardware.
 
 import unittest
 import strutils
-import ../src/nim_vulkan_compute
+import ../src/nim_vulkan_compute/ffi/types
+import ../src/nim_vulkan_compute/errors
+
+when defined(testWithVulkan):
+  import ../src/nim_vulkan_compute/ffi/vulkan
+  import ../src/nim_vulkan_compute/device
+  import ../src/nim_vulkan_compute/buffer
+  import ../src/nim_vulkan_compute/shader
+  import ../src/nim_vulkan_compute/pipeline
+  import ../src/nim_vulkan_compute/descriptor
+  import ../src/nim_vulkan_compute/command
+  import ../src/nim_vulkan_compute/sync
+  const vulkanAvailable = true
+else:
+  const vulkanAvailable = false
 
 suite "FFI Types":
   test "VkResult enum values":
@@ -22,6 +39,8 @@ suite "FFI Types":
     check VK_INSTANCE_NULL == VkInstance(nil)
     check VK_DEVICE_NULL == VkDevice(nil)
     check VK_BUFFER_NULL == VkBuffer(0)
+    check VK_COMMAND_POOL_NULL == VkCommandPool(0)
+    check VK_COMMAND_BUFFER_NULL == VkCommandBuffer(nil)
 
   test "Physical device type enum":
     check VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU == VkPhysicalDeviceType(2)
@@ -85,4 +104,435 @@ suite "Error Handling":
     let s = $e
     check "Device lost" in s
 
-echo "nim-vulkan-compute v0.0.1 - All tests passed!"
+when vulkanAvailable:
+  suite "Device Management":
+    test "VulkanDeviceInfo default values":
+      var info: VulkanDeviceInfo
+      check info.deviceName == ""
+      check info.vendorId == 0
+      check info.computeQueueFamilyIndex == 0
+
+    test "isDiscreteGPU and isIntegratedGPU":
+      var discreteDev = VulkanPhysicalDevice(
+        instance: nil,
+        handle: VK_PHYSICAL_DEVICE_NULL,
+        info: VulkanDeviceInfo(deviceType: VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+      )
+      var integratedDev = VulkanPhysicalDevice(
+        instance: nil,
+        handle: VK_PHYSICAL_DEVICE_NULL,
+        info: VulkanDeviceInfo(deviceType: VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+      )
+      check discreteDev.isDiscreteGPU == true
+      check discreteDev.isIntegratedGPU == false
+      check integratedDev.isDiscreteGPU == false
+      check integratedDev.isIntegratedGPU == true
+
+    test "hasComputeQueue":
+      var devWithQueue = VulkanPhysicalDevice(
+        instance: nil,
+        handle: VK_PHYSICAL_DEVICE_NULL,
+        info: VulkanDeviceInfo(computeQueueFamilyIndex: 0)
+      )
+      var devNoQueue = VulkanPhysicalDevice(
+        instance: nil,
+        handle: VK_PHYSICAL_DEVICE_NULL,
+        info: VulkanDeviceInfo(computeQueueFamilyIndex: -1)
+      )
+      check devWithQueue.hasComputeQueue == true
+      check devNoQueue.hasComputeQueue == false
+
+    test "memoryGiB":
+      var dev = VulkanPhysicalDevice(
+        instance: nil,
+        handle: VK_PHYSICAL_DEVICE_NULL,
+        info: VulkanDeviceInfo(deviceLocalHeapSize: 8589934592'u64)
+      )
+      check dev.memoryGiB > 7.9
+      check dev.memoryGiB < 8.1
+
+  suite "Buffer Management":
+    test "VkcBufferUsage values":
+      check vbuStorageBuffer == VkcBufferUsage(0)
+      check vbuUniformBuffer == VkcBufferUsage(1)
+      check vbuTransferSrc == VkcBufferUsage(2)
+      check vbuTransferDst == VkcBufferUsage(3)
+
+    test "VkcMemoryType values":
+      check vmtDeviceLocal == VkcMemoryType(0)
+      check vmtHostVisible == VkcMemoryType(1)
+      check vmtHostCoherent == VkcMemoryType(2)
+
+    test "VkcBuffer string representation":
+      var buffer = VkcBuffer(
+        device: nil,
+        physicalDevice: nil,
+        buffer: VK_BUFFER_NULL,
+        memory: VK_DEVICE_MEMORY_NULL,
+        size: 1024,
+        usage: vbuStorageBuffer,
+        memType: vmtDeviceLocal,
+        mapped: nil
+      )
+      let s = $buffer
+      check "VkcBuffer" in s
+      check "1024" in s
+
+  suite "FFI Bindings":
+    test "vkCreateInstance proc exists":
+      when declared(vkCreateInstance):
+        check true
+      else:
+        check false
+
+    test "vkEnumeratePhysicalDevices proc exists":
+      when declared(vkEnumeratePhysicalDevices):
+        check true
+      else:
+        check false
+
+    test "vkCreateBuffer proc exists":
+      when declared(vkCreateBuffer):
+        check true
+      else:
+        check false
+
+    test "vkAllocateMemory proc exists":
+      when declared(vkAllocateMemory):
+        check true
+      else:
+        check false
+
+    test "vkCreateShaderModule proc exists":
+      when declared(vkCreateShaderModule):
+        check true
+      else:
+        check false
+
+    test "vkCreateComputePipelines proc exists":
+      when declared(vkCreateComputePipelines):
+        check true
+      else:
+        check false
+
+  suite "Shader Management":
+    test "VkcShaderModule string representation":
+      var shader = VkcShaderModule(
+        device: VK_DEVICE_NULL,
+        handle: VK_SHADER_MODULE_NULL,
+        entryPoint: "main",
+        codeSize: 1024
+      )
+      let s = $shader
+      check "VkcShaderModule" in s
+      check "main" in s
+      check "1024" in s
+
+    test "createShaderModule rejects empty code":
+      let emptyCode: seq[byte] = @[]
+      let r = createShaderModule(VK_DEVICE_NULL, emptyCode)
+      check r.isErr
+      check r.error.kind == ekInvalidSPIRV
+
+    test "createShaderModule rejects non-aligned code":
+      let badCode: seq[byte] = @[0'u8, 1, 2]  # Not multiple of 4
+      let r = createShaderModule(VK_DEVICE_NULL, badCode)
+      check r.isErr
+      check r.error.kind == ekInvalidSPIRV
+
+  suite "Pipeline Management":
+    test "VkcDescriptorSetLayout string representation":
+      var layout = VkcDescriptorSetLayout(
+        device: VK_DEVICE_NULL,
+        handle: VK_DESCRIPTOR_SET_LAYOUT_NULL,
+        bindings: @[]
+      )
+      let s = $layout
+      check "VkcDescriptorSetLayout" in s
+
+    test "VkcPipelineLayout string representation":
+      var layout = VkcPipelineLayout(
+        device: VK_DEVICE_NULL,
+        handle: VK_PIPELINE_LAYOUT_NULL,
+        descriptorSetLayouts: @[],
+        pushConstantRanges: @[]
+      )
+      let s = $layout
+      check "VkcPipelineLayout" in s
+
+    test "VkcComputePipeline string representation":
+      var shader = VkcShaderModule(
+        device: VK_DEVICE_NULL,
+        handle: VK_SHADER_MODULE_NULL,
+        entryPoint: "compute_main",
+        codeSize: 2048
+      )
+      var layout = VkcPipelineLayout(
+        device: VK_DEVICE_NULL,
+        handle: VK_PIPELINE_LAYOUT_NULL,
+        descriptorSetLayouts: @[],
+        pushConstantRanges: @[]
+      )
+      var pipeline = VkcComputePipeline(
+        device: VK_DEVICE_NULL,
+        handle: VK_PIPELINE_NULL,
+        layout: layout,
+        shader: shader
+      )
+      let s = $pipeline
+      check "VkcComputePipeline" in s
+      check "compute_main" in s
+
+  suite "Descriptor Management":
+    test "VkcDescriptorType values":
+      check vdtStorageBuffer == VkcDescriptorType(7)
+      check vdtUniformBuffer == VkcDescriptorType(6)
+      check vdtSampler == VkcDescriptorType(0)
+
+    test "VkcDescriptorPoolSize creation":
+      let poolSize = VkcDescriptorPoolSize(
+        descType: vdtStorageBuffer,
+        count: 10
+      )
+      check poolSize.descType == vdtStorageBuffer
+      check poolSize.count == 10
+
+    test "VkcDescriptorPool string representation":
+      var pool = VkcDescriptorPool(
+        device: nil,
+        handle: VkDescriptorPool(0),
+        maxSets: 16
+      )
+      let s = $pool
+      check "VkcDescriptorPool" in s
+      check "16" in s
+
+    test "VkcDescriptorSet string representation":
+      var descSet = VkcDescriptorSet(
+        pool: nil,
+        layout: VkDescriptorSetLayout(0),
+        handle: VkDescriptorSet(0)
+      )
+      let s = $descSet
+      check "VkcDescriptorSet" in s
+
+    test "VkcDescriptorPool isValid":
+      var pool = VkcDescriptorPool(
+        device: nil,
+        handle: VkDescriptorPool(0),
+        maxSets: 16
+      )
+      check pool.isValid == false
+
+    test "VkcDescriptorSet isValid":
+      var descSet = VkcDescriptorSet(
+        pool: nil,
+        layout: VkDescriptorSetLayout(0),
+        handle: VkDescriptorSet(0)
+      )
+      check descSet.isValid == false
+
+  suite "Command Management":
+    test "VkcCommandPoolFlags values":
+      check cpfTransient == VkcCommandPoolFlags(0x01)
+      check cpfResetCommandBuffer == VkcCommandPoolFlags(0x02)
+
+    test "VkcCommandBufferLevel values":
+      check cblPrimary == VkcCommandBufferLevel(0)
+      check cblSecondary == VkcCommandBufferLevel(1)
+
+    test "VkcCommandBufferUsage values":
+      check cbuOneTimeSubmit == VkcCommandBufferUsage(0x01)
+      check cbuRenderPassContinue == VkcCommandBufferUsage(0x02)
+      check cbuSimultaneousUse == VkcCommandBufferUsage(0x04)
+
+    test "VkcCommandPool string representation":
+      var pool = VkcCommandPool(
+        handle: VK_COMMAND_POOL_NULL,
+        device: VK_DEVICE_NULL,
+        queueFamilyIndex: 0,
+        flags: 0
+      )
+      let s = $pool
+      check "VkcCommandPool" in s
+      check "queueFamily" in s
+
+    test "VkcCommandPool isValid":
+      var pool = VkcCommandPool(
+        handle: VK_COMMAND_POOL_NULL,
+        device: VK_DEVICE_NULL,
+        queueFamilyIndex: 0,
+        flags: 0
+      )
+      check pool.isValid == false
+
+    test "VkcCommandBuffer string representation":
+      var cmdBuffer = VkcCommandBuffer(
+        handle: VK_COMMAND_BUFFER_NULL,
+        pool: nil,
+        level: cblPrimary,
+        recording: false
+      )
+      let s = $cmdBuffer
+      check "VkcCommandBuffer" in s
+      check "cblPrimary" in s
+
+    test "VkcCommandBuffer isValid":
+      var cmdBuffer = VkcCommandBuffer(
+        handle: VK_COMMAND_BUFFER_NULL,
+        pool: nil,
+        level: cblPrimary,
+        recording: false
+      )
+      check cmdBuffer.isValid == false
+
+    test "VkcBufferCopyRegion creation":
+      let region = VkcBufferCopyRegion(
+        srcOffset: 0,
+        dstOffset: 1024,
+        size: 4096
+      )
+      check region.srcOffset == 0
+      check region.dstOffset == 1024
+      check region.size == 4096
+
+    test "VkcMemoryBarrier creation":
+      let barrier = VkcMemoryBarrier(
+        srcAccessMask: uint32(VK_ACCESS_SHADER_WRITE_BIT),
+        dstAccessMask: uint32(VK_ACCESS_TRANSFER_READ_BIT)
+      )
+      check barrier.srcAccessMask == 0x40
+      check barrier.dstAccessMask == 0x800
+
+  suite "FFI Command Bindings":
+    test "vkCreateCommandPool proc exists":
+      when declared(vkCreateCommandPool):
+        check true
+      else:
+        check false
+
+    test "vkAllocateCommandBuffers proc exists":
+      when declared(vkAllocateCommandBuffers):
+        check true
+      else:
+        check false
+
+    test "vkCmdDispatch proc exists":
+      when declared(vkCmdDispatch):
+        check true
+      else:
+        check false
+
+    test "vkCmdPushConstants proc exists":
+      when declared(vkCmdPushConstants):
+        check true
+      else:
+        check false
+
+    test "vkCmdDispatchIndirect proc exists":
+      when declared(vkCmdDispatchIndirect):
+        check true
+      else:
+        check false
+
+    test "vkCmdFillBuffer proc exists":
+      when declared(vkCmdFillBuffer):
+        check true
+      else:
+        check false
+
+  suite "FFI Synchronization Bindings":
+    test "vkCreateFence proc exists":
+      when declared(vkCreateFence):
+        check true
+      else:
+        check false
+
+    test "vkWaitForFences proc exists":
+      when declared(vkWaitForFences):
+        check true
+      else:
+        check false
+
+    test "vkResetFences proc exists":
+      when declared(vkResetFences):
+        check true
+      else:
+        check false
+
+    test "vkGetFenceStatus proc exists":
+      when declared(vkGetFenceStatus):
+        check true
+      else:
+        check false
+
+    test "vkCreateSemaphore proc exists":
+      when declared(vkCreateSemaphore):
+        check true
+      else:
+        check false
+
+    test "vkDestroySemaphore proc exists":
+      when declared(vkDestroySemaphore):
+        check true
+      else:
+        check false
+
+  suite "Synchronization Management":
+    test "VK_FENCE_NULL constant":
+      check VK_FENCE_NULL == VkFence(0)
+
+    test "VK_SEMAPHORE_NULL constant":
+      check VK_SEMAPHORE_NULL == VkSemaphore(0)
+
+    test "VkcFenceFlag values":
+      check vffSignaled == VkcFenceFlag(0)
+
+    test "VkcFence string representation":
+      var fence = VkcFence(
+        handle: VK_FENCE_NULL,
+        device: VK_DEVICE_NULL,
+        signaled: false
+      )
+      let s = $fence
+      check "VkcFence" in s
+      check "signaled=false" in s
+
+    test "VkcFence isValid":
+      var fence = VkcFence(
+        handle: VK_FENCE_NULL,
+        device: VK_DEVICE_NULL,
+        signaled: false
+      )
+      check fence.isValid == false
+
+    test "VkcFence isSignaled":
+      var fence = VkcFence(
+        handle: VK_FENCE_NULL,
+        device: VK_DEVICE_NULL,
+        signaled: true
+      )
+      check fence.isSignaled == true
+
+    test "VkcSemaphore string representation":
+      var semaphore = VkcSemaphore(
+        handle: VK_SEMAPHORE_NULL,
+        device: VK_DEVICE_NULL
+      )
+      let s = $semaphore
+      check "VkcSemaphore" in s
+
+    test "VkcSemaphore isValid":
+      var semaphore = VkcSemaphore(
+        handle: VK_SEMAPHORE_NULL,
+        device: VK_DEVICE_NULL
+      )
+      check semaphore.isValid == false
+
+    test "VK_MAX_TIMEOUT constant":
+      check VK_MAX_TIMEOUT == high(uint64)
+
+when vulkanAvailable:
+  echo "nim-vulkan-compute v0.0.7 - All tests passed! (with Vulkan)"
+else:
+  echo "nim-vulkan-compute v0.0.7 - All tests passed! (Vulkan tests skipped)"
