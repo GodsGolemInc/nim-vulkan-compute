@@ -96,3 +96,8 @@ proc vkGetFenceStatus*(device: VkDevice, fence: VkFence): VkResult {.cdecl, dynl
 # Semaphore
 proc vkCreateSemaphore*(device: VkDevice, pCreateInfo: pointer, pAllocator: pointer, pSemaphore: ptr VkSemaphore): VkResult {.cdecl, dynlib: vkLib, importc.}
 proc vkDestroySemaphore*(device: VkDevice, semaphore: VkSemaphore, pAllocator: pointer) {.cdecl, dynlib: vkLib, importc.}
+
+# Timeline Semaphore (VK_KHR_timeline_semaphore / Vulkan 1.2 core)
+proc vkGetSemaphoreCounterValue*(device: VkDevice, semaphore: VkSemaphore, pValue: ptr uint64): VkResult {.cdecl, dynlib: vkLib, importc.}
+proc vkWaitSemaphores*(device: VkDevice, pWaitInfo: pointer, timeout: uint64): VkResult {.cdecl, dynlib: vkLib, importc.}
+proc vkSignalSemaphore*(device: VkDevice, pSignalInfo: pointer): VkResult {.cdecl, dynlib: vkLib, importc.}

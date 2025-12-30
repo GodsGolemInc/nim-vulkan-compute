@@ -13,6 +13,7 @@ import nim_vulkan_compute/descriptor
 import nim_vulkan_compute/command
 import nim_vulkan_compute/sync
 import nim_vulkan_compute/queue
+import nim_vulkan_compute/timeline_semaphore
 
 export types
 export vulkan
@@ -25,3 +26,4 @@ export descriptor
 export command
 export sync
 export queue
+export timeline_semaphore

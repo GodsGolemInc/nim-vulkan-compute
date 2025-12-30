@@ -18,6 +18,7 @@ when defined(testWithVulkan):
   import ../src/nim_vulkan_compute/command
   import ../src/nim_vulkan_compute/sync
   import ../src/nim_vulkan_compute/queue
+  import ../src/nim_vulkan_compute/timeline_semaphore
   const vulkanAvailable = true
 else:
   const vulkanAvailable = false
@@ -602,7 +603,58 @@ when vulkanAvailable:
       else:
         check false
 
+  suite "FFI Timeline Semaphore Bindings":
+    test "vkGetSemaphoreCounterValue proc exists":
+      when declared(vkGetSemaphoreCounterValue):
+        check true
+      else:
+        check false
+
+    test "vkWaitSemaphores proc exists":
+      when declared(vkWaitSemaphores):
+        check true
+      else:
+        check false
+
+    test "vkSignalSemaphore proc exists":
+      when declared(vkSignalSemaphore):
+        check true
+      else:
+        check false
+
+  suite "Timeline Semaphore Management":
+    test "VkcTimelineSemaphore isValid":
+      var sem = VkcTimelineSemaphore(
+        handle: VK_SEMAPHORE_NULL,
+        device: VK_DEVICE_NULL,
+        initialValue: 0
+      )
+      check sem.isValid == false
+
+    test "VkcTimelineSemaphore with initial value":
+      var sem = VkcTimelineSemaphore(
+        handle: VK_SEMAPHORE_NULL,
+        device: VK_DEVICE_NULL,
+        initialValue: 42
+      )
+      check sem.initialValue == 42
+
+    test "VkcTimelineSemaphore string representation":
+      var sem = VkcTimelineSemaphore(
+        handle: VK_SEMAPHORE_NULL,
+        device: VK_DEVICE_NULL,
+        initialValue: 100
+      )
+      let s = $sem
+      check "VkcTimelineSemaphore" in s
+      check "initial=100" in s
+
+    test "Timeline semaphore error kinds exist":
+      check ekSemaphoreWaitFailed == NvkErrorKind.ekSemaphoreWaitFailed
+      check ekSemaphoreSignalFailed == NvkErrorKind.ekSemaphoreSignalFailed
+      check ekSemaphoreQueryFailed == NvkErrorKind.ekSemaphoreQueryFailed
+
 when vulkanAvailable:
-  echo "nim-vulkan-compute v0.0.8 - All tests passed! (with Vulkan)"
+  echo "nim-vulkan-compute v0.0.9 - All tests passed! (with Vulkan)"
 else:
-  echo "nim-vulkan-compute v0.0.8 - All tests passed! (Vulkan tests skipped)"
+  echo "nim-vulkan-compute v0.0.9 - All tests passed! (Vulkan tests skipped)"
