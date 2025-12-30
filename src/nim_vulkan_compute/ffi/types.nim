@@ -197,11 +197,20 @@ const
   VK_DEVICE_NULL* = VkDevice(nil)
   VK_BUFFER_NULL* = VkBuffer(0)
   VK_PIPELINE_NULL* = VkPipeline(0)
+  VK_PIPELINE_LAYOUT_NULL* = VkPipelineLayout(0)
+  VK_DESCRIPTOR_SET_LAYOUT_NULL* = VkDescriptorSetLayout(0)
+  VK_DESCRIPTOR_POOL_NULL* = VkDescriptorPool(0)
+  VK_DESCRIPTOR_SET_NULL* = VkDescriptorSet(0)
   VK_FENCE_NULL* = VkFence(0)
   VK_SEMAPHORE_NULL* = VkSemaphore(0)
   VK_QUEUE_NULL* = VkQueue(nil)
   VK_COMMAND_POOL_NULL* = VkCommandPool(0)
   VK_COMMAND_BUFFER_NULL* = VkCommandBuffer(nil)
+  VK_SHADER_MODULE_NULL* = VkShaderModule(0)
+
+# Push constant max size (Vulkan spec minimum guarantee)
+const
+  VK_MAX_PUSH_CONSTANTS_SIZE* = 128'u32
 
 # Equality operators
 proc `==`*(a, b: VkInstance): bool = cast[pointer](a) == cast[pointer](b)
@@ -209,6 +218,11 @@ proc `==`*(a, b: VkDevice): bool = cast[pointer](a) == cast[pointer](b)
 proc `==`*(a, b: VkQueue): bool = cast[pointer](a) == cast[pointer](b)
 proc `==`*(a, b: VkBuffer): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkPipeline): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkPipelineLayout): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkDescriptorSetLayout): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkDescriptorPool): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkDescriptorSet): bool = uint64(a) == uint64(b)
+proc `==`*(a, b: VkShaderModule): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkFence): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkSemaphore): bool = uint64(a) == uint64(b)
 proc `==`*(a, b: VkCommandPool): bool = uint64(a) == uint64(b)

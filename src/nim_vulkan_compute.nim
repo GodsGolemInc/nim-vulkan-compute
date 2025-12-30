@@ -14,6 +14,7 @@ import nim_vulkan_compute/command
 import nim_vulkan_compute/sync
 import nim_vulkan_compute/queue
 import nim_vulkan_compute/timeline_semaphore
+import nim_vulkan_compute/push_constants
 
 export types
 export vulkan
@@ -27,3 +28,4 @@ export command
 export sync
 export queue
 export timeline_semaphore
+export push_constants

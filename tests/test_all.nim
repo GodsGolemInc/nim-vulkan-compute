@@ -19,6 +19,7 @@ when defined(testWithVulkan):
   import ../src/nim_vulkan_compute/sync
   import ../src/nim_vulkan_compute/queue
   import ../src/nim_vulkan_compute/timeline_semaphore
+  import ../src/nim_vulkan_compute/push_constants
   const vulkanAvailable = true
 else:
   const vulkanAvailable = false
@@ -654,7 +655,184 @@ when vulkanAvailable:
       check ekSemaphoreSignalFailed == NvkErrorKind.ekSemaphoreSignalFailed
       check ekSemaphoreQueryFailed == NvkErrorKind.ekSemaphoreQueryFailed
 
+suite "FFI Push Constants Types":
+  test "VK_MAX_PUSH_CONSTANTS_SIZE constant":
+    check VK_MAX_PUSH_CONSTANTS_SIZE == 128'u32
+
+  test "New null handle constants":
+    check VK_PIPELINE_LAYOUT_NULL == VkPipelineLayout(0)
+    check VK_DESCRIPTOR_SET_LAYOUT_NULL == VkDescriptorSetLayout(0)
+    check VK_DESCRIPTOR_POOL_NULL == VkDescriptorPool(0)
+    check VK_DESCRIPTOR_SET_NULL == VkDescriptorSet(0)
+    check VK_SHADER_MODULE_NULL == VkShaderModule(0)
+
+  test "Push constant error kinds exist":
+    check ekPushConstantSizeExceeded == NvkErrorKind.ekPushConstantSizeExceeded
+    check ekPushConstantOffsetInvalid == NvkErrorKind.ekPushConstantOffsetInvalid
+    check ekPushConstantRangeInvalid == NvkErrorKind.ekPushConstantRangeInvalid
+
 when vulkanAvailable:
-  echo "nim-vulkan-compute v0.0.9 - All tests passed! (with Vulkan)"
+  suite "Push Constants Management":
+    test "VkcShaderStage values":
+      check vssVertex == VkcShaderStage(0x01)
+      check vssFragment == VkcShaderStage(0x10)
+      check vssCompute == VkcShaderStage(0x20)
+      check vssAll == VkcShaderStage(0x7FFFFFFF)
+
+    test "VkcShaderStage string representation":
+      check $vssVertex == "Vertex"
+      check $vssCompute == "Compute"
+      check $vssAll == "All"
+
+    test "stageToVk conversion":
+      check stageToVk(vssCompute) == 0x20'u32
+      check stageToVk(vssVertex) == 0x01'u32
+
+    test "stagesToVk multiple stages":
+      check stagesToVk({vssVertex, vssFragment}) == 0x11'u32
+      check stagesToVk({vssCompute}) == 0x20'u32
+
+    test "MAX_PUSH_CONSTANT_SIZE constant":
+      check MAX_PUSH_CONSTANT_SIZE == 128'u32
+
+    test "newPushConstantData default size":
+      let pc = newPushConstantData()
+      check pc.maxSize == 128
+      check pc.data.len == 128
+      check pc.isValid
+
+    test "newPushConstantData custom size":
+      let pc = newPushConstantData(64)
+      check pc.maxSize == 64
+      check pc.data.len == 64
+
+    test "VkcPushConstantData clear":
+      let pc = newPushConstantData(16)
+      discard pc.setValue(0'u32, 0xDEADBEEF'u32)
+      pc.clear()
+      check pc.data[0] == 0
+      check pc.data[3] == 0
+
+    test "VkcPushConstantData setValue":
+      let pc = newPushConstantData(16)
+      let res = pc.setValue(0'u32, 42'u32)
+      check res.isOk
+
+    test "VkcPushConstantData setValue overflow":
+      let pc = newPushConstantData(8)
+      let res = pc.setValue(6'u32, 42'u32)  # 4 bytes at offset 6 exceeds 8
+      check res.isErr
+      check res.error.kind == ekPushConstantSizeExceeded
+
+    test "VkcPushConstantData string representation":
+      let pc = newPushConstantData(64)
+      let s = $pc
+      check "VkcPushConstantData" in s
+      check "64" in s
+
+    test "newPushConstantBuilder":
+      let builder = newPushConstantBuilder()
+      check builder.currentOffset == 0
+      check builder.ranges.len == 0
+
+    test "VkcPushConstantBuilder addRange":
+      let builder = newPushConstantBuilder()
+      let res = builder.addRange(16, {vssCompute})
+      check res.isOk
+      check builder.ranges.len == 1
+      check builder.currentOffset == 16
+
+    test "VkcPushConstantBuilder addComputeRange":
+      let builder = newPushConstantBuilder()
+      discard builder.addComputeRange(32)
+      check builder.ranges.len == 1
+      check builder.ranges[0].stageFlags == 0x20
+
+    test "VkcPushConstantBuilder size validation":
+      let builder = newPushConstantBuilder()
+      let res = builder.addRange(200, vssCompute)  # Exceeds 128
+      check res.isErr
+      check res.error.kind == ekPushConstantSizeExceeded
+
+    test "VkcPushConstantBuilder alignment validation":
+      let builder = newPushConstantBuilder()
+      let res = builder.addRange(5, vssCompute)  # Not multiple of 4
+      check res.isErr
+      check res.error.kind == ekPushConstantRangeInvalid
+
+    test "VkcPushConstantBuilder zero size validation":
+      let builder = newPushConstantBuilder()
+      let res = builder.addRange(0, vssCompute)
+      check res.isErr
+      check res.error.kind == ekPushConstantRangeInvalid
+
+    test "VkcPushConstantBuilder build":
+      let builder = newPushConstantBuilder()
+      discard builder.addComputeRange(16)
+      discard builder.addComputeRange(32)
+      let ranges = builder.build()
+      check ranges.len == 2
+      check builder.totalSize == 48
+
+    test "VkcPushConstantBuilder string representation":
+      let builder = newPushConstantBuilder()
+      discard builder.addComputeRange(16)
+      let s = $builder
+      check "VkcPushConstantBuilder" in s
+      check "16" in s
+
+    test "createComputePushConstantRange":
+      let res = createComputePushConstantRange(32)
+      check res.isOk
+      let range = res.get
+      check range.offset == 0
+      check range.size == 32
+      check range.stageFlags == 0x20  # VK_SHADER_STAGE_COMPUTE_BIT
+
+    test "createComputePushConstantRange validation":
+      let res1 = createComputePushConstantRange(0)
+      check res1.isErr
+      check res1.error.kind == ekPushConstantRangeInvalid
+
+      let res2 = createComputePushConstantRange(5)
+      check res2.isErr
+      check res2.error.kind == ekPushConstantRangeInvalid
+
+      let res3 = createComputePushConstantRange(256)
+      check res3.isErr
+      check res3.error.kind == ekPushConstantSizeExceeded
+
+    test "validateRanges success":
+      let ranges = @[
+        VkcPushConstantRange(stageFlags: 0x20, offset: 0, size: 16),
+        VkcPushConstantRange(stageFlags: 0x20, offset: 16, size: 32)
+      ]
+      let res = validateRanges(ranges)
+      check res.isOk
+
+    test "validateRanges offset alignment":
+      let ranges = @[
+        VkcPushConstantRange(stageFlags: 0x20, offset: 1, size: 16)
+      ]
+      let res = validateRanges(ranges)
+      check res.isErr
+      check res.error.kind == ekPushConstantOffsetInvalid
+
+    test "validateRanges size alignment":
+      let ranges = @[
+        VkcPushConstantRange(stageFlags: 0x20, offset: 0, size: 5)
+      ]
+      let res = validateRanges(ranges)
+      check res.isErr
+      check res.error.kind == ekPushConstantRangeInvalid
+
+    test "VkcPushConstantRange string representation":
+      let range = VkcPushConstantRange(stageFlags: 0x20, offset: 0, size: 32)
+      let s = $range
+      check "VkcPushConstantRange" in s
+      check "32" in s
+
+when vulkanAvailable:
+  echo "nim-vulkan-compute v0.1.0 - All tests passed! (with Vulkan)"
 else:
-  echo "nim-vulkan-compute v0.0.9 - All tests passed! (Vulkan tests skipped)"
+  echo "nim-vulkan-compute v0.1.0 - All tests passed! (Vulkan tests skipped)"

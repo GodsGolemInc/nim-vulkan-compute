@@ -37,6 +37,12 @@ type
     ekTimeout = "Timeout"
     ekDeviceLost = "Device lost"
     ekValidationError = "Validation error"
+
+    # Push constant errors
+    ekPushConstantSizeExceeded = "Push constant size exceeded"
+    ekPushConstantOffsetInvalid = "Push constant offset invalid"
+    ekPushConstantRangeInvalid = "Push constant range invalid"
+
     ekUnknown = "Unknown Vulkan error"
 
   NvkError* = object
