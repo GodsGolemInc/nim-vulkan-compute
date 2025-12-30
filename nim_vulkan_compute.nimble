@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.0.1"
+version       = "0.0.10"
 author        = "jasagiri"
 description   = "Vulkan compute backend for Nim ML framework (SPIR-V)"
 license       = "Apache-2.0"

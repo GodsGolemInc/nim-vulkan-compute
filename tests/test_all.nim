@@ -833,6 +833,6 @@ when vulkanAvailable:
       check "32" in s
 
 when vulkanAvailable:
-  echo "nim-vulkan-compute v0.1.0 - All tests passed! (with Vulkan)"
+  echo "nim-vulkan-compute v0.0.10 - All tests passed! (with Vulkan)"
 else:
-  echo "nim-vulkan-compute v0.1.0 - All tests passed! (Vulkan tests skipped)"
+  echo "nim-vulkan-compute v0.0.10 - All tests passed! (Vulkan tests skipped)"
