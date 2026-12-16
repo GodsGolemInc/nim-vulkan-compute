@@ -1,0 +1,356 @@
+// The kernels of the Vulkan device, compiled to SPIR-V by glslc when the
+// package is built, one entry per compilation: \`vk/kernels.nim\` compiles this file once per
+// kernel with \`-DK_<name>\` (and the instance's defines).
+//
+// They are nim-cuda-compute's \`kernels.cu\` (itself nim-metal-compute's \`kernels.metal\`)
+// written in GLSL: the same formulas, the same NaN rules, the same order of every sum, so that
+// each matches nim-compute's CPU reference within nim-compute's tolerances
+// (CT-9). What differs:
+//
+// - Buffers are device addresses (buffer_reference). The host writes a kernel's arguments
+//   into its argument arena -- the buffers' addresses first, then the values, then the thread
+//   count of a one-dimensional kernel -- and pushes the arena address as the one push constant.
+//   \`Args\` below is that block, field for field as the host packs it (scalar layout = C's).
+// - No float operation is fused (\`vk/spirv.nim\` decorates them NoContraction, CT-7), and
+//   NaN, Inf and the sign of zero are kept (SignedZeroInfNanPreserve). Vulkan's division and
+//   square root are not correctly rounded; \`kdiv\` and \`ksqrt\` round them as IEEE does.
+// - A warp sum (\`__shfl_xor_sync\`, a fixed tree over 32 lanes) goes through shared memory,
+//   the same tree whatever the GPU's subgroup size (16 on Mali, 32 elsewhere).
+
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// SignedZeroInfNanPreserve for 32-bit floats: without it a Vulkan driver may assume no NaN
+// or Inf ever appears.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 4461, 32);
+
+#ifndef LOCAL_SIZE
+#define LOCAL_SIZE 256
+#endif
+layout(local_size_x = LOCAL_SIZE) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer I32 { int v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer I16 { int16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer I8 { int8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 1) buffer U8 { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+
+#define MAX_RANK 6
+
+struct Desc {
+  int rank;
+  int offset;
+  int dims[MAX_RANK];
+  int strides[MAX_RANK];
+};
+
+int offsetOf(Desc d, uint i) {
+  int off = d.offset;
+  uint r = i;
+  for (int k = d.rank - 1; k >= 0; --k) {
+    uint dim = uint(d.dims[k]);
+    off += int(r % dim) * d.strides[k];
+    r /= dim;
+  }
+  return off;
+}
+
+// The thread's index over a one-dimensional launch, which the host spreads over x and y when
+// it has more groups than the device takes in x.
+uint globalId() {
+  return (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x +
+         gl_LocalInvocationID.x;
+}
+
+// --- IEEE division and square root --------------------------------------------------------
+
+// Vulkan allows 2.5 ulp for x / y and derives sqrt from inversesqrt, while CT-7 asks for the
+// correctly rounded results (the CPU's). These compute them in integers: the operands'
+// significands as 24-bit integers, the quotient or root by 64-bit integer arithmetic, rounded
+// to nearest even by the remainder. Nothing depends on the hardware's division or fma.
+// A result in the subnormal range is rounded once more by ldexp, or flushed, as CT-8 allows.
+
+// The finite nonzero |x| as m * 2^p with m in [2^23, 2^24).
+void significand(float x, out uint m, out int p) {
+  uint u = floatBitsToUint(x) & 0x7FFFFFFFu;
+  int e = int(u >> 23);
+  m = u & 0x7FFFFFu;
+  if (e == 0) {
+    p = -149;
+    while (m < 0x800000u) { m <<= 1; p -= 1; }
+  } else {
+    m |= 0x800000u;
+    p = e - 150;
+  }
+}
+
+float kdiv(float a, float b) {
+  // 0, Inf and NaN operands: the hardware's answer is exact (0, Inf, NaN, the sign of zero).
+  if (a == 0.0 || b == 0.0 || isinf(a) || isinf(b) || isnan(a) || isnan(b)) return a / b;
+  uint ma, mb;
+  int pa, pb;
+  significand(a, ma, pa);
+  significand(b, mb, pb);
+  // q = (ma << s) / mb lies in [2^23, 2^24).
+  int s = ma >= mb ? 23 : 24;
+  uint64_t num = uint64_t(ma) << s;
+  uint64_t q = num / uint64_t(mb);
+  uint64_t r = num - q * uint64_t(mb);
+  if (2ul * r > uint64_t(mb) || (2ul * r == uint64_t(mb) && (q & 1ul) == 1ul)) q += 1ul;
+  float mag = ldexp(float(q), pa - pb - s);   // q <= 2^24: exact as a float
+  return (floatBitsToUint(a) ^ floatBitsToUint(b)) >= 0x80000000u ? -mag : mag;
+}
+
+float ksqrt(float x) {
+  if (!(x > 0.0) || isinf(x)) return sqrt(x);   // 0, -0, negative, NaN, Inf: exact or NaN
+  uint m;
+  int p;
+  significand(x, m, p);
+  // x = X * 2^(p - s) with X = m << s in [2^46, 2^48) and p - s even, so the root is
+  // sqrt(X) * 2^((p - s) / 2) with sqrt(X) in [2^23, 2^24).
+  int s = ((p - 23) & 1) == 0 ? 23 : 24;
+  uint64_t big = uint64_t(m) << s;
+  int half_ = (p - s) / 2;
+  uint64_t r = uint64_t(sqrt(float(big)));   // within a few units of the root (X is normal)
+  // The rounded root R satisfies (2R - 1)^2 < 4X < (2R + 1)^2 (4X is even, never equal).
+  uint64_t four = big << 2;
+  while ((2ul * r + 1ul) * (2ul * r + 1ul) < four) r += 1ul;
+  while (r > 0ul && (2ul * r - 1ul) * (2ul * r - 1ul) > four) r -= 1ul;
+  return ldexp(float(r), half_);
+}
+
+// --- dtypes ---------------------------------------------------------------
+
+#define DT_F32 0
+#define DT_F16 1
+#define DT_BF16 2
+#define DT_I8 3
+#define DT_I16 4
+#define DT_I32 5
+#define DT_U8 6
+#define DT_U16 7
+#define DT_U32 8
+#define DT_BOOL 9
+
+float bf16ToFloat(uint b) { return uintBitsToFloat(b << 16); }
+
+// llm_quantize's bf16FromFloat32: nearest even, a NaN stays a quiet NaN.
+uint bf16FromFloat(float f) {
+  uint x = floatBitsToUint(f);
+  if ((x & 0x7F800000u) == 0x7F800000u && (x & 0x007FFFFFu) != 0u)
+    return ((x >> 16) | 0x0040u) & 0xFFFFu;
+  return ((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16) & 0xFFFFu;
+}
+
+// IEEE half to float, exactly.
+float halfToFloat(uint h) {
+  uint sign = (h & 0x8000u) << 16;
+  uint e = (h >> 10) & 0x1Fu;
+  uint m = h & 0x3FFu;
+  if (e == 0x1Fu) return uintBitsToFloat(sign | 0x7F800000u | (m << 13));
+  if (e == 0u) {
+    if (m == 0u) return uintBitsToFloat(sign);
+    float v = float(m) * 5.9604644775390625e-8;   // 2^-24
+    return sign != 0u ? -v : v;
+  }
+  return uintBitsToFloat(sign | ((e + 112u) << 23) | (m << 13));
+}
+
+// llm_quantize's halfFromFloat32, bit for bit.
+uint halfFromFloat(float f) {
+  uint x = floatBitsToUint(f);
+  uint sign = (x >> 16) & 0x8000u;
+  int e8 = int((x >> 23) & 0xFFu);
+  uint mant = x & 0x7FFFFFu;
+  if (e8 == 0xFF) return sign | 0x7C00u | (mant != 0u ? 0x200u : 0u);
+  int e = e8 - 127 + 15;
+  if (e >= 0x1F) return sign | 0x7C00u;
+  if (e <= 0) {
+    if (e < -10) return sign;
+    uint m = mant | 0x800000u;
+    uint shift = uint(14 - e);
+    uint r = m >> shift;
+    uint rem = m & ((1u << shift) - 1u);
+    uint half_ = 1u << (shift - 1u);
+    if (rem > half_ || (rem == half_ && (r & 1u) == 1u)) r += 1u;
+    return sign | r;
+  }
+  uint r = (uint(e) << 10) | (mant >> 13);
+  uint rem = mant & 0x1FFFu;
+  if (rem > 0x1000u || (rem == 0x1000u && (r & 1u) == 1u)) r += 1u;
+  return sign | r;
+}
+
+bool isIntCode(int c) { return c >= DT_I8; }
+
+float loadFloat(uint64_t p, int code, int i) {
+  switch (code) {
+    case DT_F32: return F32(p).v[i];
+    case DT_F16: return halfToFloat(uint(U16(p).v[i]));
+    case DT_BF16: return bf16ToFloat(uint(U16(p).v[i]));
+    case DT_I8: return float(int(I8(p).v[i]));
+    case DT_I16: return float(int(I16(p).v[i]));
+    case DT_I32: return float(I32(p).v[i]);
+    case DT_U8: return float(uint(U8(p).v[i]));
+    case DT_U16: return float(uint(U16(p).v[i]));
+    case DT_U32: return float(U32(p).v[i]);
+    default: return uint(U8(p).v[i]) != 0u ? 1.0 : 0.0;
+  }
+}
+
+int64_t loadLong(uint64_t p, int code, int i) {
+  switch (code) {
+    case DT_I8: return int64_t(I8(p).v[i]);
+    case DT_I16: return int64_t(I16(p).v[i]);
+    case DT_I32: return int64_t(I32(p).v[i]);
+    case DT_U8: return int64_t(uint(U8(p).v[i]));
+    case DT_U16: return int64_t(uint(U16(p).v[i]));
+    case DT_U32: return int64_t(U32(p).v[i]);
+    default: return uint(U8(p).v[i]) != 0u ? 1l : 0l;
+  }
+}
+
+// Toward zero, saturating at [lo, hi]; NaN is 0 (see kernels.metal for why the float
+// comparison agrees with the CPU's float64 one).
+int64_t floatToLong(float x, int64_t lo, int64_t hi) {
+  if (isnan(x)) return 0l;
+  float t = trunc(x);
+  if (t <= float(lo)) return lo;
+  if (t >= float(hi)) return hi;
+  return int64_t(t);
+}
+
+void intRange(int code, out int64_t lo, out int64_t hi) {
+  switch (code) {
+    case DT_I8: lo = -128l; hi = 127l; break;
+    case DT_I16: lo = -32768l; hi = 32767l; break;
+    case DT_I32: lo = -2147483648l; hi = 2147483647l; break;
+    case DT_U8: lo = 0l; hi = 255l; break;
+    case DT_U16: lo = 0l; hi = 65535l; break;
+    default: lo = 0l; hi = 4294967295l; break;
+  }
+}
+
+void storeLong(uint64_t p, int code, int i, int64_t v) {
+  switch (code) {
+    case DT_I8: I8(p).v[i] = int8_t(v); break;
+    case DT_I16: I16(p).v[i] = int16_t(v); break;
+    case DT_I32: I32(p).v[i] = int(v); break;
+    case DT_U8: U8(p).v[i] = uint8_t(v); break;
+    case DT_U16: U16(p).v[i] = uint16_t(v); break;
+    case DT_U32: U32(p).v[i] = uint(v); break;
+    default: break;
+  }
+}
+
+void storeFloat(uint64_t p, int code, int i, float x) {
+  switch (code) {
+    case DT_F32: F32(p).v[i] = x; break;
+    case DT_F16: U16(p).v[i] = uint16_t(halfFromFloat(x)); break;
+    case DT_BF16: U16(p).v[i] = uint16_t(bf16FromFloat(x)); break;
+    case DT_BOOL: U8(p).v[i] = uint8_t(x != 0.0 ? 1u : 0u); break;
+    default: {
+      int64_t lo, hi;
+      intRange(code, lo, hi);
+      storeLong(p, code, i, floatToLong(x, lo, hi));
+    }
+  }
+}
+
+int64_t clampLong(int64_t v, int64_t lo, int64_t hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// nim-compute's NanDrop ordinal of a cast: the word of the device's record (\`nanFlags\`) that
+// an operation sets to 1 when it drops a NaN of its input. Only 1 is ever
+// written, never read and changed, so the record is the same in whatever order the threads
+// write it (ND-4).
+#define ND_CAST 7
+
+void noteCast(uint64_t drops, float v, int code) {
+  if (isnan(v) && code >= DT_I8) U32(drops).v[ND_CAST] = 1u;
+}
+
+// Nim's max (system/comparisons.nim, Nim 2.2): \`if y <= x or y != y: x else: y\`.
+float nimMax(float x, float y) { return (y <= x || isnan(y)) ? x : y; }
+
+struct ConvertParams { int srcCode; int dstCode; };
+struct BitsParams { int size; uint lo; uint hi; };
+
+// --- copy and fill --------------------------------------------------------
+
+#ifdef K_k_convert
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t src; uint64_t dst; uint64_t drops; Desc s; Desc d; ConvertParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  int so = offsetOf(A.s, gid), dO = offsetOf(A.d, gid);
+  ConvertParams p = A.p;
+  if (isIntCode(p.srcCode)) {
+    int64_t v = loadLong(A.src, p.srcCode, so);
+    if (p.dstCode == DT_BOOL) U8(A.dst).v[dO] = uint8_t(v != 0l ? 1u : 0u);
+    else if (isIntCode(p.dstCode)) {
+      int64_t lo, hi;
+      intRange(p.dstCode, lo, hi);
+      storeLong(A.dst, p.dstCode, dO, clampLong(v, lo, hi));
+    } else storeFloat(A.dst, p.dstCode, dO, float(v));
+  } else {
+    float v = loadFloat(A.src, p.srcCode, so);
+    noteCast(A.drops, v, p.dstCode);
+    storeFloat(A.dst, p.dstCode, dO, v);
+  }
+}
+#endif
+
+#ifdef K_k_copy_bits
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t src; uint64_t dst; Desc s; Desc d; BitsParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  int so = offsetOf(A.s, gid), dO = offsetOf(A.d, gid);
+  switch (A.p.size) {
+    case 1: U8(A.dst).v[dO] = U8(A.src).v[so]; break;
+    case 2: U16(A.dst).v[dO] = U16(A.src).v[so]; break;
+    case 4: U32(A.dst).v[dO] = U32(A.src).v[so]; break;
+    default: U64(A.dst).v[dO] = U64(A.src).v[so]; break;
+  }
+}
+#endif
+
+#ifdef K_k_fill
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t dst; Desc d; BitsParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  int dO = offsetOf(A.d, gid);
+  BitsParams p = A.p;
+  switch (p.size) {
+    case 1: U8(A.dst).v[dO] = uint8_t(p.lo); break;
+    case 2: U16(A.dst).v[dO] = uint16_t(p.lo); break;
+    case 4: U32(A.dst).v[dO] = p.lo; break;
+    default: U64(A.dst).v[dO] = (uint64_t(p.hi) << 32) | uint64_t(p.lo); break;
+  }
+}
+#endif

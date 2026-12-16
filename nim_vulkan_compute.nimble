@@ -12,8 +12,8 @@ requires "nim >= 2.0.0"
 
 # Tasks
 
-task test, "Run all tests":
-  exec "nim c -r tests/test_all.nim"
+task test, "Run all tests (config.nims' test: tests/test_all.nim and tests/external/test_*.nim)":
+  exec "nim test"
 
 task docs, "Generate documentation":
   exec "nim doc --project --index:on --outdir:docs/api src/nim_vulkan_compute.nim"

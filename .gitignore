@@ -3,3 +3,6 @@ tests/**/test_*
 !tests/**/test_*.nim
 !tests/**/test_*/
 tests/**/*.dSYM/
+# The shared config's build directory and the binaries testAndroid pushes
+target/
+bin/
