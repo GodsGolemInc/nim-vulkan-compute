@@ -58,8 +58,15 @@ proc noContraction*(words: seq[uint32]): seq[uint32] {.compileTime.} =
     result.add [(3'u32 shl 16) or opDecorate, id, decorationNoContraction]
   result.add words[insertAt .. ^1]
 
+proc commandsRun(): bool {.compileTime.} =
+  ## False under `nim check`, where the compiler runs no command and every gorgeEx gives ""
+  ## (Nim's compiler/vmops: cmdCheck). Checking needs no SPIR-V.
+  gorgeEx("echo vkc").output.strip == "vkc"
+
 proc compileKernel*(source, defines: string): seq[uint32] {.compileTime.} =
   ## `source` compiled for Vulkan 1.2 with `defines` (`-DNAME=VALUE ...`), as SPIR-V words.
+  ## Under `nim check` nothing is compiled and the words are empty.
+  if not commandsRun(): return
   let cmd = quoteShell(findGlslc()) & " --target-env=vulkan1.2 -O -fshader-stage=compute -mfmt=num " &
             defines & " - -o -"
   let (output, code) = gorgeEx(cmd, source, cache = "vkc-1")
@@ -69,4 +76,6 @@ proc compileKernel*(source, defines: string): seq[uint32] {.compileTime.} =
   for token in output.split({',', ' ', '\n', '\r', '\t'}):
     if token.len > 0:
       words.add uint32(parseHexInt(token))
+  if words.len <= 5 or words[0] != 0x07230203'u32:
+    error("nim-vulkan-compute: glslc gave no SPIR-V module (" & defines & "):\n" & output)
   noContraction(words)

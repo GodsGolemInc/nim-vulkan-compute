@@ -13,7 +13,8 @@
 //   `Args` below is that block, field for field as the host packs it (scalar layout = C's).
 // - No float operation is fused (`vk/spirv.nim` decorates them NoContraction, CT-7), and
 //   NaN, Inf and the sign of zero are kept (SignedZeroInfNanPreserve). Vulkan's division and
-//   square root are not correctly rounded; `kdiv` and `ksqrt` round them as IEEE does.
+//   square root are not correctly rounded; nim-kernel-gen's `kg_div` and `kg_sqrt` round them
+//   as IEEE does.
 // - A warp sum (`__shfl_xor_sync`, a fixed tree over 32 lanes) goes through shared memory,
 //   the same tree whatever the GPU's subgroup size (16 on Mali, 32 elsewhere).
 
@@ -47,87 +48,10 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64 { uint64
 
 #define MAX_RANK 6
 
-struct Desc {
-  int rank;
-  int offset;
-  int dims[MAX_RANK];
-  int strides[MAX_RANK];
-};
-
-int offsetOf(Desc d, uint i) {
-  int off = d.offset;
-  uint r = i;
-  for (int k = d.rank - 1; k >= 0; --k) {
-    uint dim = uint(d.dims[k]);
-    off += int(r % dim) * d.strides[k];
-    r /= dim;
-  }
-  return off;
-}
-
-// The thread's index over a one-dimensional launch, which the host spreads over x and y when
-// it has more groups than the device takes in x.
-uint globalId() {
-  return (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * gl_WorkGroupSize.x +
-         gl_LocalInvocationID.x;
-}
-
-// --- IEEE division and square root --------------------------------------------------------
-
-// Vulkan allows 2.5 ulp for x / y and derives sqrt from inversesqrt, while CT-7 asks for the
-// correctly rounded results (the CPU's). These compute them in integers: the operands'
-// significands as 24-bit integers, the quotient or root by 64-bit integer arithmetic, rounded
-// to nearest even by the remainder. Nothing depends on the hardware's division or fma.
-// A result in the subnormal range is rounded once more by ldexp, or flushed, as CT-8 allows.
-
-// The finite nonzero |x| as m * 2^p with m in [2^23, 2^24).
-void significand(float x, out uint m, out int p) {
-  uint u = floatBitsToUint(x) & 0x7FFFFFFFu;
-  int e = int(u >> 23);
-  m = u & 0x7FFFFFu;
-  if (e == 0) {
-    p = -149;
-    while (m < 0x800000u) { m <<= 1; p -= 1; }
-  } else {
-    m |= 0x800000u;
-    p = e - 150;
-  }
-}
-
-float kdiv(float a, float b) {
-  // 0, Inf and NaN operands: the hardware's answer is exact (0, Inf, NaN, the sign of zero).
-  if (a == 0.0 || b == 0.0 || isinf(a) || isinf(b) || isnan(a) || isnan(b)) return a / b;
-  uint ma, mb;
-  int pa, pb;
-  significand(a, ma, pa);
-  significand(b, mb, pb);
-  // q = (ma << s) / mb lies in [2^23, 2^24).
-  int s = ma >= mb ? 23 : 24;
-  uint64_t num = uint64_t(ma) << s;
-  uint64_t q = num / uint64_t(mb);
-  uint64_t r = num - q * uint64_t(mb);
-  if (2ul * r > uint64_t(mb) || (2ul * r == uint64_t(mb) && (q & 1ul) == 1ul)) q += 1ul;
-  float mag = ldexp(float(q), pa - pb - s);   // q <= 2^24: exact as a float
-  return (floatBitsToUint(a) ^ floatBitsToUint(b)) >= 0x80000000u ? -mag : mag;
-}
-
-float ksqrt(float x) {
-  if (!(x > 0.0) || isinf(x)) return sqrt(x);   // 0, -0, negative, NaN, Inf: exact or NaN
-  uint m;
-  int p;
-  significand(x, m, p);
-  // x = X * 2^(p - s) with X = m << s in [2^46, 2^48) and p - s even, so the root is
-  // sqrt(X) * 2^((p - s) / 2) with sqrt(X) in [2^23, 2^24).
-  int s = ((p - 23) & 1) == 0 ? 23 : 24;
-  uint64_t big = uint64_t(m) << s;
-  int half_ = (p - s) / 2;
-  uint64_t r = uint64_t(sqrt(float(big)));   // within a few units of the root (X is normal)
-  // The rounded root R satisfies (2R - 1)^2 < 4X < (2R + 1)^2 (4X is even, never equal).
-  uint64_t four = big << 2;
-  while ((2ul * r + 1ul) * (2ul * r + 1ul) < four) r += 1ul;
-  while (r > 0ul && (2ul * r - 1ul) * (2ul * r - 1ul) > four) r -= 1ul;
-  return ldexp(float(r), half_);
-}
+// kg_Layout (a strided view: offset, dims and strides in elements), kg_at, kg_globalId and the
+// correctly rounded kg_div and kg_sqrt, kg_exp, kg_log and kg_tanh are nim-kernel-gen's, the
+// ones its generated kernels below call; `vk/kernels.nim` puts them here.
+// nim-kernel-gen: glslPrelude
 
 // --- dtypes ---------------------------------------------------------------
 
@@ -282,7 +206,9 @@ void noteCast(uint64_t drops, float v, int code) {
 }
 
 // Nim's max (system/comparisons.nim, Nim 2.2): `if y <= x or y != y: x else: y`.
-float nimMax(float x, float y) { return (y <= x || isnan(y)) ? x : y; }
+// Compared through nim-kernel-gen's kg_le: Mali's driver turns a select on a float comparison
+// into max and loses the sign of a zero.
+float nimMax(float x, float y) { return (kg_le(y, x) || kg_isnan(floatBitsToUint(y))) ? x : y; }
 
 struct ConvertParams { int srcCode; int dstCode; };
 struct BitsParams { int size; uint lo; uint hi; };
@@ -291,14 +217,14 @@ struct BitsParams { int size; uint lo; uint hi; };
 
 #ifdef K_k_convert
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
-  uint64_t src; uint64_t dst; uint64_t drops; Desc s; Desc d; ConvertParams p; uint count;
+  uint64_t src; uint64_t dst; uint64_t drops; kg_Layout s; kg_Layout d; ConvertParams p; uint count;
 };
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
-  int so = offsetOf(A.s, gid), dO = offsetOf(A.d, gid);
+  int so = kg_at(A.s, gid), dO = kg_at(A.d, gid);
   ConvertParams p = A.p;
   if (isIntCode(p.srcCode)) {
     int64_t v = loadLong(A.src, p.srcCode, so);
@@ -318,14 +244,14 @@ void main() {
 
 #ifdef K_k_copy_bits
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
-  uint64_t src; uint64_t dst; Desc s; Desc d; BitsParams p; uint count;
+  uint64_t src; uint64_t dst; kg_Layout s; kg_Layout d; BitsParams p; uint count;
 };
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
-  int so = offsetOf(A.s, gid), dO = offsetOf(A.d, gid);
+  int so = kg_at(A.s, gid), dO = kg_at(A.d, gid);
   switch (A.p.size) {
     case 1: U8(A.dst).v[dO] = U8(A.src).v[so]; break;
     case 2: U16(A.dst).v[dO] = U16(A.src).v[so]; break;
@@ -337,14 +263,14 @@ void main() {
 
 #ifdef K_k_fill
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
-  uint64_t dst; Desc d; BitsParams p; uint count;
+  uint64_t dst; kg_Layout d; BitsParams p; uint count;
 };
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
-  int dO = offsetOf(A.d, gid);
+  int dO = kg_at(A.d, gid);
   BitsParams p = A.p;
   switch (p.size) {
     case 1: U8(A.dst).v[dO] = uint8_t(p.lo); break;
@@ -355,30 +281,22 @@ void main() {
 }
 #endif
 
-// --- transcendental functions ----------------------------------------------
-
-// Vulkan's own exp, log and tanh (measured against CT-9 before any is
-// replaced). Every call goes through these three names, so a replacement is made here once.
-float kexp(float x) { return exp(x); }
-float klog(float x) { return log(x); }
-float ktanh(float x) { return tanh(x); }
-
 // --- along one axis -------------------------------------------------------
 
 struct AxisParams { int op; int n; int xStep; int yStep; };
 
 #ifdef K_k_reduce
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
-  uint64_t x; uint64_t y; Desc dx; Desc dy; AxisParams p; uint count;
+  uint64_t x; uint64_t y; kg_Layout dx; kg_Layout dy; AxisParams p; uint count;
 };
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   F32 x = F32(A.x);
   AxisParams p = A.p;
-  int xo = offsetOf(A.dx, gid);
+  int xo = kg_at(A.dx, gid);
   float r;
   if (p.op == 2) {
     float acc = x.v[xo];
@@ -391,25 +309,25 @@ void main() {
   } else {
     float total = 0.0;
     for (int i = 0; i < p.n; ++i) total += x.v[xo + i * p.xStep];
-    r = p.op == 1 ? kdiv(total, float(p.n)) : total;
+    r = p.op == 1 ? kg_div(total, float(p.n)) : total;
   }
-  F32(A.y).v[offsetOf(A.dy, gid)] = r;
+  F32(A.y).v[kg_at(A.dy, gid)] = r;
 }
 #endif
 
 #ifdef K_k_softmax
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
-  uint64_t x; uint64_t y; Desc dx; Desc dy; AxisParams p; uint count;
+  uint64_t x; uint64_t y; kg_Layout dx; kg_Layout dy; AxisParams p; uint count;
 };
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   F32 x = F32(A.x);
   F32 y = F32(A.y);
   AxisParams p = A.p;
-  int xo = offsetOf(A.dx, gid), yo = offsetOf(A.dy, gid);
+  int xo = kg_at(A.dx, gid), yo = kg_at(A.dy, gid);
   float m = x.v[xo];
   for (int i = 1; i < p.n; ++i) {
     float v = x.v[xo + i * p.xStep];
@@ -417,11 +335,11 @@ void main() {
   }
   float total = 0.0;
   for (int i = 0; i < p.n; ++i) {
-    float e = kexp(x.v[xo + i * p.xStep] - m);
+    float e = kg_exp(x.v[xo + i * p.xStep] - m);
     y.v[yo + i * p.yStep] = e;
     total += e;
   }
-  for (int i = 0; i < p.n; ++i) y.v[yo + i * p.yStep] = kdiv(y.v[yo + i * p.yStep], total);
+  for (int i = 0; i < p.n; ++i) y.v[yo + i * p.yStep] = kg_div(y.v[yo + i * p.yStep], total);
 }
 #endif
 
@@ -515,7 +433,7 @@ float rowScale(F32 x, int base, int n, float eps) {
     comp = (t - sum) - term;
     sum = t;
   }
-  return kdiv(1.0, ksqrt(kdiv(sum, float(n)) + eps));
+  return kg_div(1.0, kg_sqrt(kg_div(sum, float(n)) + eps));
 }
 
 #ifdef K_k_rms_norm
@@ -525,7 +443,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint r = globalId();
+  uint r = kg_globalId();
   if (r >= A.count) return;
   RowParams p = A.p;
   F32 x = F32(A.x), y = F32(A.y), w = F32(A.w);
@@ -545,7 +463,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint r = globalId();
+  uint r = kg_globalId();
   if (r >= A.count) return;
   RowParams p = A.p;
   F32(A.scale).v[p.sOff + int(r)] = rowScale(F32(A.x), p.xOff + int(r) * p.n, p.n, p.eps);
@@ -559,7 +477,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint r = globalId();
+  uint r = kg_globalId();
   if (r >= A.count) return;
   RowParams p = A.p;
   F32 x = F32(A.x), g = F32(A.g), w = F32(A.w), dx = F32(A.dx);
@@ -573,7 +491,7 @@ void main() {
     comp = (t - dot) - term;
     dot = t;
   }
-  float coef = kdiv(s * s * s, float(p.n)) * dot;
+  float coef = kg_div(s * s * s, float(p.n)) * dot;
   for (int j = 0; j < p.n; ++j) {
     float wj = p.hasWeight != 0 ? w.v[p.wOff + j] : 1.0;
     dx.v[p.yOff + base + j] = s * g.v[p.gOff + base + j] * wj - coef * x.v[p.xOff + base + j];
@@ -588,7 +506,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint j = globalId();
+  uint j = kg_globalId();
   if (j >= A.count) return;
   RowParams p = A.p;
   F32 x = F32(A.x), g = F32(A.g), scale = F32(A.scale);
@@ -613,7 +531,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   RopeParams p = A.p;
   F32 x = F32(A.x), y = F32(A.y);
@@ -640,7 +558,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   MaskParams p = A.p;
   int c = int(gid % uint(p.cols));
@@ -656,7 +574,7 @@ void main() {
 struct LossParams { int n; int count; int k; int first; float softcap; float gradScale; int sOff; int tOff; int pOff; int rOff; int dOff; };
 
 float cappedScore(float s, float softcap) {
-  return softcap == 0.0 ? s : softcap * ktanh(kdiv(s, softcap));
+  return softcap == 0.0 ? s : softcap * kg_tanh(kg_div(s, softcap));
 }
 
 #ifdef K_k_ce_chunk
@@ -666,7 +584,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint i = globalId();
+  uint i = kg_globalId();
   if (i >= A.count) return;
   LossParams p = A.p;
   F32 scores = F32(A.scores), probs = F32(A.probs), st = F32(A.state);
@@ -675,8 +593,8 @@ void main() {
   int sb = p.rOff + int(i) * 3;
   float m = st.v[sb];
   for (int j = 0; j < p.count; ++j) m = nimMax(m, cappedScore(scores.v[row + j], p.softcap));
-  float s = st.v[sb + 1] * kexp(st.v[sb] - m);
-  for (int j = 0; j < p.count; ++j) s += kexp(cappedScore(scores.v[row + j], p.softcap) - m);
+  float s = st.v[sb + 1] * kg_exp(st.v[sb] - m);
+  for (int j = 0; j < p.count; ++j) s += kg_exp(cappedScore(scores.v[row + j], p.softcap) - m);
   st.v[sb] = m;
   st.v[sb + 1] = s;
   for (int j = 0; j < p.k; ++j) {
@@ -694,7 +612,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   LossParams p = A.p;
   F32 scores = F32(A.scores), probs = F32(A.probs);
@@ -709,12 +627,12 @@ void main() {
     float s = scores.v[p.sOff + int(gid)];
     float l = F32(A.lse).v[p.rOff + i];
     if (p.softcap == 0.0) {
-      result = kexp(s - l) * p.gradScale;
+      result = kg_exp(s - l) * p.gradScale;
       for (int m = 0; m < p.k; ++m)
         if (targets.v[tg + m] == p.first + j) result = result - probs.v[pr + m] * p.gradScale;
     } else {
-      float th = ktanh(kdiv(s, p.softcap));
-      float g = kexp(p.softcap * th - l);
+      float th = kg_tanh(kg_div(s, p.softcap));
+      float g = kg_exp(p.softcap * th - l);
       for (int m = 0; m < p.k; ++m)
         if (targets.v[tg + m] == p.first + j) g -= probs.v[pr + m];
       result = g * p.gradScale * (1.0 - th * th);
@@ -785,7 +703,7 @@ void rowValues(F32 g, int gOff, int gw, F32 k, int kOff, int dk, int base, int s
   for (int r = 0; r < R; ++r) {
     int i = sg + DELTA_SG * r;
     bool inside = i < dk;
-    a[r] = inside ? kexp(g.v[gOff + base * gw + (gw == 1 ? 0 : i)]) : 0.0;
+    a[r] = inside ? kg_exp(g.v[gOff + base * gw + (gw == 1 ? 0 : i)]) : 0.0;
     kk[r] = inside ? k.v[kOff + base * dk + i] : 0.0;
   }
 }
@@ -956,7 +874,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   DeltaReduceParams p = A.p;
   F32 part = F32(A.part);
@@ -1010,7 +928,7 @@ void main() {
       }
     }
     float step = dt.v[q.dtOff + t * q.h + h];
-    float decay = kexp(step * a.v[q.aOff + h]);
+    float decay = kg_exp(step * a.v[q.aOff + h]);
     float u = col ? step * x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
     float part = 0.0;
     for (int r = 0; r < R; ++r) {
@@ -1067,7 +985,7 @@ void main() {
     }
     for (int t = first; t < last; ++t) {
       float step = dt.v[q.dtOff + t * q.h + h];
-      float decay = kexp(step * ah);
+      float decay = kg_exp(step * ah);
       float u = col ? step * x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
       for (int r = 0; r < R; ++r) {
         int n = sg + DELTA_SG * r;
@@ -1080,7 +998,7 @@ void main() {
     for (int t = last - 1; t >= first; --t) {
       int j = t - first + 1;
       float step = dt.v[q.dtOff + t * q.h + h];
-      float decay = kexp(step * ah);
+      float decay = kg_exp(step * ah);
       float gv = col ? gy.v[q.gyOff + (t * q.h + h) * q.p + p] : 0.0;
       float xv = col ? x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
       float decayPart = 0.0, duPart = 0.0;
@@ -1123,7 +1041,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   SsmReduceParams q = A.q;
   F32 part = F32(A.part);
@@ -1150,7 +1068,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   SsmReduceParams q = A.q;
   F32 part = F32(A.part);
@@ -1181,7 +1099,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   ConvParams p = A.p;
   F32 x = F32(A.x), w = F32(A.w);
@@ -1202,7 +1120,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   ConvParams p = A.p;
   F32 g = F32(A.g), w = F32(A.w);
@@ -1223,7 +1141,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   ConvParams p = A.p;
   F32 g = F32(A.g), x = F32(A.x);
@@ -1248,7 +1166,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint gid = globalId();
+  uint gid = kg_globalId();
   if (gid >= A.count) return;
   RowsParams p = A.p;
   int i = int(gid) / p.width, j = int(gid) % p.width;
@@ -1282,7 +1200,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint j = globalId();
+  uint j = kg_globalId();
   if (j >= A.count) return;
   RowsParams p = A.p;
   F32 src = F32(A.src), dst = F32(A.dst);
@@ -1306,7 +1224,7 @@ float rowNorm(F32 x, int base, int n) {
     comp = (t - sum) - term;
     sum = t;
   }
-  return ksqrt(sum);
+  return kg_sqrt(sum);
 }
 
 #ifdef K_k_l2_normalize
@@ -1316,13 +1234,13 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint r = globalId();
+  uint r = kg_globalId();
   if (r >= A.count) return;
   L2Params p = A.p;
   F32 x = F32(A.x), y = F32(A.y);
   int base = int(r) * p.n;
   float d = nimMax(rowNorm(x, p.xOff + base, p.n), p.eps);
-  for (int j = 0; j < p.n; ++j) y.v[p.yOff + base + j] = kdiv(x.v[p.xOff + base + j], d);
+  for (int j = 0; j < p.n; ++j) y.v[p.yOff + base + j] = kg_div(x.v[p.xOff + base + j], d);
 }
 #endif
 
@@ -1333,14 +1251,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint r = globalId();
+  uint r = kg_globalId();
   if (r >= A.count) return;
   L2Params p = A.p;
   F32 x = F32(A.x), g = F32(A.g), dx = F32(A.dx);
   int base = int(r) * p.n;
   float norm = rowNorm(x, p.xOff + base, p.n);
   if (norm <= p.eps) {
-    for (int j = 0; j < p.n; ++j) dx.v[p.yOff + base + j] = kdiv(g.v[p.gOff + base + j], p.eps);
+    for (int j = 0; j < p.n; ++j) dx.v[p.yOff + base + j] = kg_div(g.v[p.gOff + base + j], p.eps);
     return;
   }
   float dot = 0.0, comp = 0.0;
@@ -1350,9 +1268,9 @@ void main() {
     comp = (t - dot) - term;
     dot = t;
   }
-  dot = kdiv(dot, norm * norm);
+  dot = kg_div(dot, norm * norm);
   for (int j = 0; j < p.n; ++j)
-    dx.v[p.yOff + base + j] = kdiv(g.v[p.gOff + base + j] - x.v[p.xOff + base + j] * dot, norm);
+    dx.v[p.yOff + base + j] = kg_div(g.v[p.gOff + base + j] - x.v[p.xOff + base + j] * dot, norm);
 }
 #endif
 
@@ -1367,7 +1285,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint j = globalId();
+  uint j = kg_globalId();
   if (j >= A.count) return;
   EmaParams q = A.q;
   F32 x = F32(A.x), p = F32(A.p), y = F32(A.y);
@@ -1387,7 +1305,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint j = globalId();
+  uint j = kg_globalId();
   if (j >= A.count) return;
   EmaParams q = A.q;
   F32 gy = F32(A.gy), x = F32(A.x), p = F32(A.p), y = F32(A.y), dx = F32(A.dx), part = F32(A.part);
@@ -1410,7 +1328,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint i = globalId();
+  uint i = kg_globalId();
   if (i >= A.count) return;
   EmaParams q = A.q;
   F32 part = F32(A.part);
@@ -1431,7 +1349,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Arg
 layout(push_constant, scalar) uniform PC { Args a; } pc;
 void main() {
   Args A = pc.a;
-  uint i = globalId();
+  uint i = kg_globalId();
   if (i >= A.count) return;
   AdamParams q = A.q;
   F32 values = F32(A.values), m = F32(A.m), v = F32(A.v);
@@ -1442,6 +1360,13 @@ void main() {
   v.v[q.sOff + int(i)] = vi;
   float x = values.v[q.vOff + int(i)];
   float decayed = q.wd == 0.0 ? x : x * (1.0 - q.lr * q.wd);
-  values.v[q.vOff + int(i)] = decayed - q.lr * kdiv(kdiv(mi, q.c1), ksqrt(kdiv(vi, q.c2)) + q.eps);
+  values.v[q.vOff + int(i)] = decayed - q.lr * kg_div(kg_div(mi, q.c1), kg_sqrt(kg_div(vi, q.c2)) + q.eps);
 }
 #endif
+
+// --- elementwise ----------------------------------------------------------
+
+// k_binary, k_unary and k_unary_backward: nim-kernel-gen generates them from nim-compute's Nim
+// formulas (`gpu_kernels`, the procs the CPU reference calls), each guarded by #ifdef K_<name>.
+// `vk/kernels.nim` puts `elementwiseKernelsGlsl` here (`withElementwiseKernels`).
+// nim-kernel-gen: elementwiseKernels

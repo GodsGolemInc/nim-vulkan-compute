@@ -2,6 +2,9 @@
 ## when the package is built, with the workgroup size it was compiled
 ## for. The backend makes a pipeline of an entry the first time it is dispatched.
 
+import std/strutils
+import kernel_gen
+import compute/gpu_ops
 import ./spirv
 
 type
@@ -12,7 +15,14 @@ type
 
   KernelEntry = tuple[name, defines: string, localSize: int]
 
-const kernelSource = staticRead("../kernels.comp")
+const
+  preludeMarker = "// nim-kernel-gen: glslPrelude"
+  kernelSource = withElementwiseKernels(staticRead("../kernels.comp"), elementwiseKernelsGlsl)
+
+proc withPrelude(source: string): string {.compileTime.} =
+  ## `source` with its one `preludeMarker` line replaced by nim-kernel-gen's `glslPrelude`.
+  doAssert source.count(preludeMarker) == 1, "kernels.comp needs exactly one " & preludeMarker
+  source.replace(preludeMarker, glslPrelude)
 
 proc entries(): seq[KernelEntry] {.compileTime.} =
   ## The kernels gpu_ops dispatches by name. One-dimensional kernels run 256 threads per
@@ -24,7 +34,8 @@ proc entries(): seq[KernelEntry] {.compileTime.} =
                "k_ce_chunk", "k_ce_chunk_backward", "k_delta_reduce", "k_ssm_reduce_bc",
                "k_ssm_reduce_dt", "k_conv1d", "k_conv1d_dx", "k_conv1d_dw", "k_gather_rows",
                "k_scatter_add_rows", "k_l2_normalize", "k_l2_normalize_backward", "k_ema_scan",
-               "k_ema_scan_backward", "k_ema_dp", "k_adamw"]:
+               "k_ema_scan_backward", "k_ema_dp", "k_adamw", "k_binary", "k_unary",
+               "k_unary_backward"]:
     result.add (name, "-DK_" & name, 256)
   for a in 0 .. 2:
     for b in 0 .. 2:
@@ -37,6 +48,6 @@ proc entries(): seq[KernelEntry] {.compileTime.} =
 proc build(): seq[KernelBinary] {.compileTime.} =
   for e in entries():
     result.add KernelBinary(name: e.name, localSize: e.localSize,
-      words: compileKernel(kernelSource, e.defines & " -DLOCAL_SIZE=" & $e.localSize))
+      words: compileKernel(withPrelude(kernelSource), e.defines & " -DLOCAL_SIZE=" & $e.localSize))
 
 const kernelBinaries* = build()

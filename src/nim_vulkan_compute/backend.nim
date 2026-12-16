@@ -19,6 +19,11 @@
 ##   them). A buffer dropped while recorded work may still read it is freed after the next sync.
 ## - `launchKernel` (`Backend.kernel`) is nil: there is no compiler on the device to turn a
 ##   kernel source into SPIR-V at run time (decision 8).
+## - `gemm` is the tiled `k_gemm_<a>_<b>` of `kernels.comp` for every operand (there is no
+##   vendor BLAS to call), as on Metal.
+##
+## Status (2026-12-16): nim-compute's conformance tests (`tests/external/test_vkc01_*.nim`) pass on
+## a Pixel 6 (Mali-G78) and on MoltenVK (Apple M2), launchKernel's skipped.
 
 import std/tables
 import compute/[device, gpu_ops]
@@ -237,6 +242,11 @@ proc record(s: VulkanState): Result[void, ComputeError] =
     s.recording = true
   ok()
 
+func valueAt(offset, size: int): int =
+  ## Where a value of `size` bytes goes at or after `offset` in the argument block.
+  let align = (if size >= 4: 4 elif size >= 2: 2 else: 1)
+  (offset + align - 1) and not (align - 1)
+
 proc dispatch(_: typedesc[VulkanKernels], dev: Device, kernel: string, buffers: openArray[Buffer],
               args: openArray[(pointer, int)], grid: array[3, int], group: int): Result[void, ComputeError] =
   ## One-dimensional (`group` 0): `grid[0]` threads in workgroups of the kernel's size, the
@@ -247,9 +257,12 @@ proc dispatch(_: typedesc[VulkanKernels], dev: Device, kernel: string, buffers: 
   if group != 0 and group != p.localSize:
     return err(computeErr(cekBackend, "vulkan: " & kernel & " runs " & $p.localSize &
       " threads per group, asked for " & $group))
+  # C's layout, which GLSL's scalar block layout is: each value at a multiple of its size up
+  # to 4 (a bool at any byte, an int32, a float or a struct of them at 4), the thread count
+  # at 4. A value of 8-byte alignment (a struct holding an int64) is not among gpu_ops' args.
   var bytes = 8 * buffers.len
-  for a in args: bytes += (a[1] + 3) and not 3
-  if group == 0: bytes += 4
+  for a in args: bytes = valueAt(bytes, a[1]) + a[1]
+  if group == 0: bytes = valueAt(bytes, 4) + 4
   if bytes > arenaBytes:
     return err(computeErr(cekShape, "vulkan: " & $bytes & " bytes of arguments for " & kernel))
   var groups = grid
@@ -274,9 +287,11 @@ proc dispatch(_: typedesc[VulkanKernels], dev: Device, kernel: string, buffers: 
     copyMem(at(s.arenaHost, pos), addr address, 8)
     pos += 8
   for a in args:
+    pos = start + valueAt(pos - start, a[1])
     if a[1] > 0: copyMem(at(s.arenaHost, pos), a[0], a[1])
-    pos += (a[1] + 3) and not 3
+    pos += a[1]
   if group == 0:
+    pos = start + valueAt(pos - start, 4)
     var count = uint32(grid[0])
     copyMem(at(s.arenaHost, pos), addr count, 4)
   s.arenaUsed = (start + bytes + argsAlign - 1) and not (argsAlign - 1)
@@ -300,6 +315,17 @@ proc scratch(_: typedesc[VulkanKernels], dev: Device, floats: int): Result[Buffe
   let handle = ? vkAlloc(dev, bytes)
   noteAllocated()
   ok(Buffer(device: dev, handle: handle, byteLen: bytes, host: handle))
+
+proc vkGemm(dev: Device, a, b, c: View, transA, transB, accumulate: bool
+           ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.} =
+  ## The tiled `k_gemm_<a>_<b>` of `kernels.comp` for every operand: tiles of 64 x 64, 256
+  ## threads each, reading float32, float16 and bfloat16 operands where they are.
+  let p = ? gemmParams(a, b, c, transA, transB, accumulate)
+  if c.numel == 0: return ok()
+  let r = c.dims.len
+  let batches = if r == 3: c.dims[0] else: 1
+  VulkanKernels.dispatch(dev, gemmKernel(p), [a.buffer, b.buffer, c.buffer], [arg(p)],
+                         [(c.dims[r - 1] + 63) div 64, (c.dims[r - 2] + 63) div 64, batches], 256)
 
 # --- the device -----------------------------------------------------------
 
@@ -504,7 +530,26 @@ proc newVulkanDevice*(): Result[Device, ComputeError] {.raises: [].} =
     backend: Backend(
       alloc: vkAlloc, free: vkFree, hostPointer: vkHostPointer,
       copyIn: vkCopyIn, copyOut: vkCopyOut, sync: vkSync, trim: vkTrim,
-      copyView: gpuCopyView[VulkanKernels], fill: gpuFill[VulkanKernels]))
+      copyView: gpuCopyView[VulkanKernels], fill: gpuFill[VulkanKernels], gemm: vkGemm,
+      unary: gpuUnary[VulkanKernels], unaryBackward: gpuUnaryBackward[VulkanKernels],
+      binary: gpuBinary[VulkanKernels], reduce: gpuReduce[VulkanKernels],
+      softmax: gpuSoftmax[VulkanKernels],
+      rmsNorm: gpuRmsNorm[VulkanKernels], rmsNormBackward: gpuRmsNormBackward[VulkanKernels],
+      rope: gpuRope[VulkanKernels], causalMask: gpuCausalMask[VulkanKernels],
+      crossEntropyChunk: gpuCrossEntropyChunk[VulkanKernels],
+      crossEntropyChunkBackward: gpuCrossEntropyChunkBackward[VulkanKernels],
+      gatedDeltaRule: gpuGatedDeltaRule[VulkanKernels],
+      gatedDeltaRuleBackward: gpuGatedDeltaRuleBackward[VulkanKernels],
+      causalConv1d: gpuCausalConv1d[VulkanKernels],
+      causalConv1dBackward: gpuCausalConv1dBackward[VulkanKernels],
+      gatherRows: gpuGatherRows[VulkanKernels], scatterAddRows: gpuScatterAddRows[VulkanKernels],
+      l2Normalize: gpuL2Normalize[VulkanKernels],
+      l2NormalizeBackward: gpuL2NormalizeBackward[VulkanKernels],
+      ssmScan: gpuSsmScan[VulkanKernels], ssmScanBackward: gpuSsmScanBackward[VulkanKernels],
+      emaScan: gpuEmaScan[VulkanKernels], emaScanBackward: gpuEmaScanBackward[VulkanKernels],
+      adamW: gpuAdamW[VulkanKernels]))
+  # `kernel` (launchKernel) stays nil, cekUnsupported: a source cannot become SPIR-V where the
+  # program runs.
   # The record of dropped NaN the kernels write into.
   ? openNanFlags(dev)
   ok(dev)
