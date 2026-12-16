@@ -360,6 +360,229 @@ struct GemmParams {
   int aOffset; int bOffset; int cOffset;
 };
 
+#ifdef K_SNAKE_BETA
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x, alpha, invBeta, y, bias;
+  int t, xo, ao, io, yo, bo, useBias;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args p = pc.a;
+  int t = int(gl_GlobalInvocationID.x), ch = int(gl_WorkGroupID.y);
+  if (t >= p.t) return;
+  int idx = ch*p.t+t;
+  float z = F32(p.x).v[p.xo+idx];
+  if (p.useBias != 0) z += F32(p.bias).v[p.bo+ch];
+  float s = sin(z*F32(p.alpha).v[p.ao+ch]);
+  F32(p.y).v[p.yo+idx] = z + s*s*F32(p.invBeta).v[p.io+ch];
+}
+#endif
+
+#ifdef K_DENSE_CONV1D
+struct DenseParams { int t, n, ic, oc, k, dilation, left, stride, flags, xo, wo, yo, bo, ro; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x, w, y, bias, residual;
+  DenseParams p;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+#if defined(UP_TWO)
+// For K=2*stride, output q*stride+phase uses exactly two taps per
+// channel. Four consecutive q values share five input samples.
+void main() {
+  DenseParams p = pc.a.p;
+  int lane = int(gl_LocalInvocationID.x);
+  int o = int(gl_WorkGroupID.y)*32 + (lane/8)*4;
+  int tile = int(gl_WorkGroupID.x)*8 + lane%8;
+  int q = (tile/p.stride)*4;
+  int phase = tile%p.stride;
+  if (o >= p.oc || q > p.t) return;
+  vec4 acc[4];
+  for (int r=0; r<4; ++r) acc[r]=vec4(0.0);
+  for (int i=0; i<p.ic; ++i) {
+    int at = p.xo+i*p.t+q;
+    float prev = q>0 ? F32(pc.a.x).v[at-1] : 0.0;
+    vec4 cur = vec4(0.0);
+    for (int l=0; l<4; ++l) {
+      if (q+l<p.t) cur[l]=F32(pc.a.x).v[at+l];
+    }
+    vec4 prior = vec4(prev,cur.xyz);
+    for (int r=0; r<4; ++r) {
+      int wi=p.wo+((o+r)*p.ic+i)*p.k+phase;
+      acc[r]=fma(cur,vec4(F32(pc.a.w).v[wi]),acc[r]);
+      acc[r]=fma(prior,vec4(F32(pc.a.w).v[wi+p.stride]),acc[r]);
+    }
+  }
+  for (int r=0; r<4; ++r) {
+    if ((p.flags & 2)!=0) acc[r]+=vec4(F32(pc.a.bias).v[p.bo+o+r]);
+    for (int l=0; l<4 && q+l<=p.t; ++l) {
+      int idx=(o+r)*p.n+(q+l)*p.stride+phase;
+      if ((p.flags & 4)!=0) acc[r][l]+=F32(pc.a.residual).v[p.ro+idx];
+      F32(pc.a.y).v[p.yo+idx]=acc[r][l];
+    }
+  }
+}
+#elif defined(DENSE_TAPS)
+#ifdef PAIR_K
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer F32Tile { vec4 v[]; };
+#endif
+// A lane reuses four adjacent samples across four output channels.
+// The host selects this variant for complete tiles and FP16 weights.
+void main() {
+  DenseParams p = pc.a.p;
+  int lane = int(gl_LocalInvocationID.x);
+  int o = int(gl_WorkGroupID.y)*32 + (lane/8)*4;
+  int j = int(gl_WorkGroupID.x)*32 + (lane%8)*4;
+  if (o >= p.oc || j >= p.n) return;
+  vec4 acc[4];
+  for (int r=0; r<4; ++r) acc[r] = vec4(0.0);
+#ifdef PAIR_K
+  // Contiguous K=1 projection: one packed weight load per channel pair.
+  // Keep the reduction order identical to the scalar-weight variant.
+  for (int i=0; i<p.ic; i+=2) {
+    int at = (p.xo+i*p.t+j)/4;
+    vec4 a = F32Tile(pc.a.x).v[at];
+    vec4 b = F32Tile(pc.a.x).v[at+p.t/4];
+    for (int r=0; r<4; ++r) {
+      vec2 pair = unpackHalf2x16(U32(pc.a.w).v[(p.wo+(o+r)*p.ic+i)/2]);
+      acc[r] = fma(a,vec4(pair.x),acc[r]);
+      acc[r] = fma(b,vec4(pair.y),acc[r]);
+    }
+  }
+#else
+  for (int i=0; i<p.ic; ++i) {
+    for (int tap=0; tap<DENSE_TAPS; ++tap) {
+      int at = p.xo+i*p.t+j+tap*p.dilation;
+      vec4 x = vec4(F32(pc.a.x).v[at], F32(pc.a.x).v[at+1],
+                    F32(pc.a.x).v[at+2], F32(pc.a.x).v[at+3]);
+      for (int r=0; r<4; ++r) {
+        int wi = p.wo + ((o+r)*p.ic+i)*DENSE_TAPS + tap;
+        float a = unpackHalf2x16(uint(U16(pc.a.w).v[wi])).x;
+        acc[r] = fma(x, vec4(a), acc[r]);
+      }
+    }
+  }
+#endif
+  for (int r=0; r<4; ++r) {
+    if ((p.flags & 2) != 0) acc[r] += vec4(F32(pc.a.bias).v[p.bo+o+r]);
+    for (int l=0; l<4; ++l) {
+      int idx = (o+r)*p.n+j+l;
+      if ((p.flags & 4) != 0) acc[r][l] += F32(pc.a.residual).v[p.ro+idx];
+      F32(pc.a.y).v[p.yo+idx] = acc[r][l];
+    }
+  }
+}
+#else
+float convWeight(int idx) {
+  return (pc.a.p.flags & 1) != 0 ? unpackHalf2x16(uint(U16(pc.a.w).v[idx])).x : F32(pc.a.w).v[idx];
+}
+void main() {
+  DenseParams p = pc.a.p;
+  int lane = int(gl_LocalInvocationID.x);
+  int o = int(gl_WorkGroupID.y)*8 + lane/8;
+  int j = int(gl_WorkGroupID.x)*32 + (lane%8)*4;
+  if (o >= p.oc || j >= p.n) return;
+  vec4 sum = vec4(0.0);
+  bool full = j+3 < p.n;
+  if (p.stride == 0 && j >= p.left && full) {
+    // Four adjacent samples share each tap. K=1 does not expand the input.
+    for (int i=0; i<p.ic; ++i) {
+      int a = p.xo + i*p.t + j-p.left;
+      for (int tap=0; tap<p.k; ++tap) {
+        int at = a + tap*p.dilation;
+        vec4 x = vec4(F32(pc.a.x).v[at], F32(pc.a.x).v[at+1],
+                      F32(pc.a.x).v[at+2], F32(pc.a.x).v[at+3]);
+        sum = fma(x, vec4(convWeight(p.wo+(o*p.ic+i)*p.k+tap)), sum);
+      }
+    }
+  } else {
+    for (int i=0; i<p.ic; ++i) {
+      for (int tap=0; tap<p.k; ++tap) {
+        float w = convWeight(p.wo+(o*p.ic+i)*p.k+tap);
+        for (int l=0; l<4 && j+l<p.n; ++l) {
+          int at;
+          if (p.stride != 0) {
+            int pos = j+l-tap;
+            if (pos < 0 || pos%p.stride != 0) continue;
+            at = pos/p.stride;
+          } else {
+            at = j+l-p.left+tap*p.dilation;
+          }
+          if (at >= 0 && at < p.t) sum[l] = fma(F32(pc.a.x).v[p.xo+i*p.t+at], w, sum[l]);
+        }
+      }
+    }
+  }
+  if ((p.flags & 2) != 0) sum += vec4(F32(pc.a.bias).v[p.bo+o]);
+  for (int l=0; l<4 && j+l<p.n; ++l) {
+    int idx = o*p.n+j+l;
+    if ((p.flags & 4) != 0) sum[l] += F32(pc.a.residual).v[p.ro+idx];
+    F32(pc.a.y).v[p.yo+idx] = sum[l];
+  }
+}
+#endif
+
+#endif
+
+// GGML Q4_K: two binary16 factors, 12 packed bytes of six-bit scales
+// and minima, then four groups of 32 pairs of four-bit weights.
+#ifdef K_GEMV_Q4K
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t w; uint64_t x; uint64_t y; int blocks; int silu;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+shared float sums[32];
+void main() {
+  Args a = pc.a;
+  int lane = int(gl_LocalInvocationID.x), row = int(gl_WorkGroupID.x);
+  float sum = 0.0;
+  for (int b = 0; b < a.blocks; ++b) {
+    int base = 144*(row*a.blocks + b);
+    float d = halfToFloat(uint(U16(a.w).v[base/2]));
+    float dm = halfToFloat(uint(U16(a.w).v[base/2+1]));
+    for (int g = 0; g < 8; ++g) {
+      int i = base + 4 + (g & 3);
+      uint s = uint(U8(a.w).v[i]), m = uint(U8(a.w).v[i+4]);
+      uint hi = uint(U8(a.w).v[i+8]);
+      uint sc = g < 4 ? (s & 63u) : ((hi & 15u) | ((s >> 6) << 4));
+      uint mn = g < 4 ? (m & 63u) : ((hi >> 4) | ((m >> 6) << 4));
+      uint q = uint(U8(a.w).v[base+16+32*(g/2)+lane]);
+      float w = d*float(sc)*float((q >> (4*(g&1))) & 15u) - dm*float(mn);
+      sum = fma(w, F32(a.x).v[256*b + 32*g + lane], sum);
+    }
+  }
+  sums[lane] = sum;
+  for (int stepSize=16; stepSize>0; stepSize/=2) {
+    barrier();
+    if (lane < stepSize) sums[lane] += sums[lane+stepSize];
+  }
+  if (lane == 0) F32(a.y).v[row] = a.silu != 0 ? sums[0]/(1.0+exp(-sums[0])) : sums[0];
+}
+#endif
+
+#ifdef K_GEMV_F32
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t a; uint64_t b; uint64_t c; GemmParams p;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  GemmParams p = A.p;
+  int j = int(gl_GlobalInvocationID.x);
+  if (j >= p.n) return;
+  int batch = int(gl_WorkGroupID.z);
+  int ai = p.aOffset + batch*p.aBatch;
+  int bj = p.bOffset + batch*p.bBatch + j*(p.transB != 0 ? p.bRow : p.bCol);
+  int sa = p.transA != 0 ? p.aRow : p.aCol;
+  int sb = p.transB != 0 ? p.bCol : p.bRow;
+  float sum = 0.0;
+  for (int l = 0; l < p.k; ++l)
+    sum = fma(F32(A.a).v[ai + l*sa], F32(A.b).v[bj + l*sb], sum);
+  int ci = p.cOffset + batch*p.cBatch + j;
+  F32 c = F32(A.c);
+  c.v[ci] = p.accumulate != 0 ? c.v[ci] + sum : sum;
+}
+#endif
+
 #ifdef K_GEMM
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
   uint64_t a; uint64_t b; uint64_t c; GemmParams p;

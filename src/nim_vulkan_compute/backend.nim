@@ -19,13 +19,12 @@
 ##   them). A buffer dropped while recorded work may still read it is freed after the next sync.
 ## - `launchKernel` (`Backend.kernel`) is nil: there is no compiler on the device to turn a
 ##   kernel source into SPIR-V at run time (decision 8).
-## - `gemm` is the tiled `k_gemm_<a>_<b>` of `kernels.comp` for every operand (there is no
-##   vendor BLAS to call), as on Metal.
+## - `gemm` uses k_gemv_f32 for single-row FP32 projections and tiled k_gemm_<a>_<b> otherwise.
 ##
 ## Status (2026-12-16): nim-compute's conformance tests (`tests/external/test_vkc01_*.nim`) pass on
 ## a Pixel 6 (Mali-G78) and on MoltenVK (Apple M2), launchKernel's skipped.
 
-import std/tables
+import std/[tables, os]
 import compute/[device, gpu_ops]
 import ./vk/[api, kernels]
 
@@ -66,6 +65,7 @@ type
     instance, phys, device, queue: pointer
     family: uint32
     memoryType: uint32
+    pairPointwise: bool
     info: DeviceInfo
     allocations: Table[pointer, Allocation]   ## by host address, the buffer's handle
     deferred: seq[pointer]                    ## dropped while recorded work may read them
@@ -316,14 +316,33 @@ proc scratch(_: typedesc[VulkanKernels], dev: Device, floats: int): Result[Buffe
   noteAllocated()
   ok(Buffer(device: dev, handle: handle, byteLen: bytes, host: handle))
 
+proc vkDenseConv(dev: Device, x, w, y, bias, residual: Buffer, p: Conv1dParams
+                 ): Result[void, ComputeError] =
+  if p.stride in 2'i32..8'i32 and p.k == 2*p.stride and p.oc mod 4 == 0 and
+      p.t >= 4 and (p.flags and 1) == 0:
+    let tiles = (int(p.t)+4) div 4
+    if tiles * int(p.stride) <= 65535*8:
+      return VulkanKernels.dispatch(dev, "k_up_conv1d", [x, w, y, bias, residual],
+          [arg(p)], [(tiles*int(p.stride)+7) div 8, (int(p.oc)+31) div 32, 1], 64)
+  if p.k == 1 and p.stride == 0 and p.left == 0 and
+      (p.flags and 1) != 0 and p.n mod 4 == 0 and p.oc mod 4 == 0:
+    let pair = stateOf(dev).pairPointwise and p.ic mod 2 == 0 and p.wo mod 2 == 0 and p.xo mod 4 == 0
+    let kernel = if pair: "k_dense_conv1d_pair" else: "k_dense_conv1d_1"
+    return VulkanKernels.dispatch(dev, kernel,
+        [x, w, y, bias, residual], [arg(p)], [(int(p.n)+31) div 32, (int(p.oc)+31) div 32, 1], 64)
+  gpuConv1d[VulkanKernels](dev, x, w, y, bias, residual, p)
+
 proc vkGemm(dev: Device, a, b, c: View, transA, transB, accumulate: bool
            ): Result[void, ComputeError] {.nimcall, raises: [], gcsafe.} =
-  ## The tiled `k_gemm_<a>_<b>` of `kernels.comp` for every operand: tiles of 64 x 64, 256
+  ## One-row FP32 products use k_gemv_f32. The other products use tiles of 64 x 64, 256
   ## threads each, reading float32, float16 and bfloat16 operands where they are.
   let p = ? gemmParams(a, b, c, transA, transB, accumulate)
   if c.numel == 0: return ok()
   let r = c.dims.len
   let batches = if r == 3: c.dims[0] else: 1
+  if p.m == 1 and a.dtype == dtFloat32 and b.dtype == dtFloat32:
+    return VulkanKernels.dispatch(dev, "k_gemv_f32", [a.buffer, b.buffer, c.buffer], [arg(p)],
+                                  [(c.dims[r - 1] + 31) div 32, 1, batches], 32)
   VulkanKernels.dispatch(dev, gemmKernel(p), [a.buffer, b.buffer, c.buffer], [arg(p)],
                          [(c.dims[r - 1] + 63) div 64, (c.dims[r - 2] + 63) div 64, batches], 256)
 
@@ -463,6 +482,7 @@ proc open(): Result[VulkanState, ComputeError] =
     return err(computeErr(cekDevice, "vulkan: no device the kernels can run on: " & $reasons))
   var props: VkPhysicalDeviceProperties
   s.inst.getPhysicalDeviceProperties(s.phys, addr props)
+  s.pairPointwise = getEnv("NIM_VK_POINTWISE") == "pair"
   s.info = DeviceInfo(name: nameOf(props.deviceName), apiVersion: props.apiVersion,
                       maxWorkGroupCount: min(props.limits.maxComputeWorkGroupCount[0],
                         min(props.limits.maxComputeWorkGroupCount[1], props.limits.maxComputeWorkGroupCount[2])))
@@ -531,6 +551,7 @@ proc newVulkanDevice*(): Result[Device, ComputeError] {.raises: [].} =
       alloc: vkAlloc, free: vkFree, hostPointer: vkHostPointer,
       copyIn: vkCopyIn, copyOut: vkCopyOut, sync: vkSync, trim: vkTrim,
       copyView: gpuCopyView[VulkanKernels], fill: gpuFill[VulkanKernels], gemm: vkGemm,
+      gemvQ4K: gpuGemvQ4K[VulkanKernels], snakeBeta: gpuSnake[VulkanKernels], conv1d: vkDenseConv,
       unary: gpuUnary[VulkanKernels], unaryBackward: gpuUnaryBackward[VulkanKernels],
       binary: gpuBinary[VulkanKernels], reduce: gpuReduce[VulkanKernels],
       softmax: gpuSoftmax[VulkanKernels],

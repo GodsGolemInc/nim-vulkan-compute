@@ -37,6 +37,13 @@ proc entries(): seq[KernelEntry] {.compileTime.} =
                "k_ema_scan_backward", "k_ema_dp", "k_adamw", "k_binary", "k_unary",
                "k_unary_backward"]:
     result.add (name, "-DK_" & name, 256)
+  result.add ("k_snake_beta", "-DK_SNAKE_BETA", 128)
+  result.add ("k_up_conv1d", "-DK_DENSE_CONV1D -DUP_TWO", 64)
+  result.add ("k_dense_conv1d", "-DK_DENSE_CONV1D", 64)
+  result.add ("k_dense_conv1d_pair", "-DK_DENSE_CONV1D -DDENSE_TAPS=1 -DPAIR_K", 64)
+  result.add ("k_dense_conv1d_1", "-DK_DENSE_CONV1D -DDENSE_TAPS=1", 64)
+  result.add ("k_gemv_q4k", "-DK_GEMV_Q4K", 32)
+  result.add ("k_gemv_f32", "-DK_GEMV_F32", 32)
   for a in 0 .. 2:
     for b in 0 .. 2:
       result.add ("k_gemm_" & $a & "_" & $b, "-DK_GEMM -DGEMM_AC=" & $a & " -DGEMM_BC=" & $b, 256)

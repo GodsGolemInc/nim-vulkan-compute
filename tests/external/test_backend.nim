@@ -113,3 +113,65 @@ suite "VKC-02, 04, 05, 06: on a Vulkan device":
       check sync(dev).isOk
       check kernelStats(dev).liveAllocations == live
       check floats(y) == newSeq[float32](256).mapItTo(3.5'f32)
+
+  # SPEC: VKC-01
+  test "Single-row projection with offsets, batch, transposed weights and accumulation":
+    if opened.isErr: skip()
+    else:
+      let dev = opened.get
+      let n = 35
+      let x = upload(dev, @[0'f32,1,2,3,4,5,6])
+      let a = viewOf(x.buffer, dtFloat32, [2,3,1], offset=4).get
+      var weights = newSeq[float32](2*n*3)
+      for i in 0..<weights.len: weights[i] = float32(i mod 13)
+      let w = upload(dev, weights)
+      let b = viewOf(w.buffer, dtFloat32, [2,n,3]).get
+      let c = newView(dev, dtFloat32, [2,1,n]).get
+      check fill(c, 7.0).isOk
+      check gemm(a, b, c, true, true, accumulate=true).isOk
+      let got = floats(c)
+      for i in 0..<got.len:
+        var expected = 7'f32
+        for k in 0..<3: expected += float32(1 + 3*(i div n) + k)*weights[3*i+k]
+        check got[i] == expected
+
+  # SPEC: VKC-01
+  test "Q4_K with packed high scale bits, multiple blocks and nonuniform inputs":
+    if opened.isErr: skip()
+    else:
+      let dev = opened.get
+      const rows = 37
+      const cols = 512
+      var packed = newSeq[byte](rows*288)
+      var expected = newSeq[float32](rows)
+      var input = newSeq[float32](cols)
+      for i in 0..<cols: input[i] = float32(i mod 7 - 3) / 8
+      for row in 0..<rows:
+        for b in 0..1:
+          let off = (2*row+b)*144
+          packed[off+1] = 0x20 # 1/128
+          packed[off+3] = 0x24 # 1/64
+          for g in 0..7:
+            let sc = (row+g*11+b*17) mod 64
+            let mn = (row*3+g*5+b*13) mod 64
+            let i = off+4+(g mod 4)
+            if g < 4:
+              packed[i] = byte(sc)
+              packed[i+4] = byte(mn)
+            else:
+              packed[i] = packed[i] or byte((sc shr 4) shl 6)
+              packed[i+4] = packed[i+4] or byte((mn shr 4) shl 6)
+              packed[i+8] = byte((sc mod 16)+16*(mn mod 16))
+            for j in 0..31:
+              let q = (g+row+b+j) mod 16
+              let p = off+16+32*(g div 2)+j
+              packed[p] = packed[p] or byte(q shl (4*(g mod 2)))
+              expected[row] += input[b*256+g*32+j]*float32(sc*q-2*mn)/128
+      let w = allocBuffer(dev,packed.len).get
+      writeBytes(w,0,packed).get
+      let x = upload(dev,input)
+      let y = newView(dev,dtFloat32,[rows]).get
+      check gemvQ4K(w,x.buffer,y.buffer,rows,cols-1).isErr
+      check gemvQ4K(w,x.buffer,y.buffer,rows+1,cols).isErr
+      check gemvQ4K(w,x.buffer,y.buffer,rows,cols).isOk
+      check floats(y) == expected
