@@ -1,2 +1,5 @@
 # Build outputs
-/tests/test_all
+tests/**/test_*
+!tests/**/test_*.nim
+!tests/**/test_*/
+tests/**/*.dSYM/
