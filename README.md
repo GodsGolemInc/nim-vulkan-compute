@@ -43,6 +43,15 @@ nim testAndroid    # the same tests on the Android device adb reaches, built wit
 `tests/external/test_vkc01_*.nim` are nim-compute's conformance tests (VKC-01), run here with the
 Vulkan device compiled in.
 
+## Speed
+
+Measured on 2026-12-16, the best of 10 runs, timed until `sync`. On a Pixel 6 (Mali-G78), with
+4M elements: add 15.3 ms, div 15.9 ms, sqrt 5.2 ms, exp 5.6 ms, tanh 5.5 ms; a 1024 x 1024 x 1024
+gemm 144 ms (about 15 GFLOPS; nim-compute's CPU reference takes 2,181 ms on the same phone).
+With the built-in `/`, `sqrt`, `exp` and `tanh` in place of the correctly rounded functions:
+div 14.2 ms, sqrt 5.1 ms, exp 4.5 ms, tanh 4.4 ms, so correct rounding costs 0 to 25 %. On MoltenVK
+(Apple M2) the runs varied by up to 2x, more than the differences; gemm took 3.1 to 4.4 ms.
+
 ## License
 
 Apache-2.0
