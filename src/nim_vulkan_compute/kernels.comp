@@ -1,8 +1,8 @@
 // The kernels of the Vulkan device, compiled to SPIR-V by glslc when the
-// package is built, one entry per compilation: \`vk/kernels.nim\` compiles this file once per
-// kernel with \`-DK_<name>\` (and the instance's defines).
+// package is built, one entry per compilation: `vk/kernels.nim` compiles this file once per
+// kernel with `-DK_<name>` (and the instance's defines).
 //
-// They are nim-cuda-compute's \`kernels.cu\` (itself nim-metal-compute's \`kernels.metal\`)
+// They are nim-cuda-compute's `kernels.cu` (itself nim-metal-compute's `kernels.metal`)
 // written in GLSL: the same formulas, the same NaN rules, the same order of every sum, so that
 // each matches nim-compute's CPU reference within nim-compute's tolerances
 // (CT-9). What differs:
@@ -10,11 +10,11 @@
 // - Buffers are device addresses (buffer_reference). The host writes a kernel's arguments
 //   into its argument arena -- the buffers' addresses first, then the values, then the thread
 //   count of a one-dimensional kernel -- and pushes the arena address as the one push constant.
-//   \`Args\` below is that block, field for field as the host packs it (scalar layout = C's).
-// - No float operation is fused (\`vk/spirv.nim\` decorates them NoContraction, CT-7), and
+//   `Args` below is that block, field for field as the host packs it (scalar layout = C's).
+// - No float operation is fused (`vk/spirv.nim` decorates them NoContraction, CT-7), and
 //   NaN, Inf and the sign of zero are kept (SignedZeroInfNanPreserve). Vulkan's division and
-//   square root are not correctly rounded; \`kdiv\` and \`ksqrt\` round them as IEEE does.
-// - A warp sum (\`__shfl_xor_sync\`, a fixed tree over 32 lanes) goes through shared memory,
+//   square root are not correctly rounded; `kdiv` and `ksqrt` round them as IEEE does.
+// - A warp sum (`__shfl_xor_sync`, a fixed tree over 32 lanes) goes through shared memory,
 //   the same tree whatever the GPU's subgroup size (16 on Mali, 32 elsewhere).
 
 #version 460
@@ -271,7 +271,7 @@ int64_t clampLong(int64_t v, int64_t lo, int64_t hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// nim-compute's NanDrop ordinal of a cast: the word of the device's record (\`nanFlags\`) that
+// nim-compute's NanDrop ordinal of a cast: the word of the device's record (`nanFlags`) that
 // an operation sets to 1 when it drops a NaN of its input. Only 1 is ever
 // written, never read and changed, so the record is the same in whatever order the threads
 // write it (ND-4).
@@ -281,7 +281,7 @@ void noteCast(uint64_t drops, float v, int code) {
   if (isnan(v) && code >= DT_I8) U32(drops).v[ND_CAST] = 1u;
 }
 
-// Nim's max (system/comparisons.nim, Nim 2.2): \`if y <= x or y != y: x else: y\`.
+// Nim's max (system/comparisons.nim, Nim 2.2): `if y <= x or y != y: x else: y`.
 float nimMax(float x, float y) { return (y <= x || isnan(y)) ? x : y; }
 
 struct ConvertParams { int srcCode; int dstCode; };
@@ -352,5 +352,1096 @@ void main() {
     case 4: U32(A.dst).v[dO] = p.lo; break;
     default: U64(A.dst).v[dO] = (uint64_t(p.hi) << 32) | uint64_t(p.lo); break;
   }
+}
+#endif
+
+// --- transcendental functions ----------------------------------------------
+
+// Vulkan's own exp, log and tanh (measured against CT-9 before any is
+// replaced). Every call goes through these three names, so a replacement is made here once.
+float kexp(float x) { return exp(x); }
+float klog(float x) { return log(x); }
+float ktanh(float x) { return tanh(x); }
+
+// --- along one axis -------------------------------------------------------
+
+struct AxisParams { int op; int n; int xStep; int yStep; };
+
+#ifdef K_k_reduce
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t y; Desc dx; Desc dy; AxisParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  F32 x = F32(A.x);
+  AxisParams p = A.p;
+  int xo = offsetOf(A.dx, gid);
+  float r;
+  if (p.op == 2) {
+    float acc = x.v[xo];
+    for (int i = 1; i < p.n; ++i) {
+      float v = x.v[xo + i * p.xStep];
+      if (isnan(acc)) break;
+      if (isnan(v) || v > acc) acc = v;
+    }
+    r = acc;
+  } else {
+    float total = 0.0;
+    for (int i = 0; i < p.n; ++i) total += x.v[xo + i * p.xStep];
+    r = p.op == 1 ? kdiv(total, float(p.n)) : total;
+  }
+  F32(A.y).v[offsetOf(A.dy, gid)] = r;
+}
+#endif
+
+#ifdef K_k_softmax
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t y; Desc dx; Desc dy; AxisParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  F32 x = F32(A.x);
+  F32 y = F32(A.y);
+  AxisParams p = A.p;
+  int xo = offsetOf(A.dx, gid), yo = offsetOf(A.dy, gid);
+  float m = x.v[xo];
+  for (int i = 1; i < p.n; ++i) {
+    float v = x.v[xo + i * p.xStep];
+    if (v > m) m = v;
+  }
+  float total = 0.0;
+  for (int i = 0; i < p.n; ++i) {
+    float e = kexp(x.v[xo + i * p.xStep] - m);
+    y.v[yo + i * p.yStep] = e;
+    total += e;
+  }
+  for (int i = 0; i < p.n; ++i) y.v[yo + i * p.yStep] = kdiv(y.v[yo + i * p.yStep], total);
+}
+#endif
+
+// --- matrix product -------------------------------------------------------
+
+// A workgroup of 256 threads computes a 64 x 64 tile of c, each thread 4 x 4 of it; k is walked
+// in steps of 16 through shared memory, where the operands arrive as float whatever their
+// dtype, stride or transpose (zero beyond the edges). Every element sums k in ascending order.
+// The instance is chosen by GEMM_AC / GEMM_BC, the operands' dtype codes (nim-compute's
+// `gemmKernel`). The products are fused (`fma`), as CT-7 allows for gemm.
+struct GemmParams {
+  int m; int n; int k;
+  int transA; int transB; int accumulate;
+  int aCode; int bCode;
+  int aBatch; int aRow; int aCol;
+  int bBatch; int bRow; int bCol;
+  int cBatch; int cRow;
+  int aOffset; int bOffset; int cOffset;
+};
+
+#ifdef K_GEMM
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t a; uint64_t b; uint64_t c; GemmParams p;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+
+float loadAs(uint64_t p, int code, int i) {
+  if (code == DT_F16) return halfToFloat(uint(U16(p).v[i]));
+  if (code == DT_BF16) return bf16ToFloat(uint(U16(p).v[i]));
+  return F32(p).v[i];
+}
+
+shared float As[16][65];   // [l][i], padded against bank conflicts
+shared float Bs[16][65];   // [l][j]
+
+void main() {
+  Args A = pc.a;
+  GemmParams p = A.p;
+  const int tid = int(gl_LocalInvocationID.x), tx = tid % 16, ty = tid / 16;
+  const int bi = int(gl_WorkGroupID.z), i0 = int(gl_WorkGroupID.y) * 64, j0 = int(gl_WorkGroupID.x) * 64;
+  const int sAi = p.transA != 0 ? p.aCol : p.aRow, sAl = p.transA != 0 ? p.aRow : p.aCol;
+  const int sBl = p.transB != 0 ? p.bCol : p.bRow, sBj = p.transB != 0 ? p.bRow : p.bCol;
+  const int ab = p.aOffset + bi * p.aBatch, bb = p.bOffset + bi * p.bBatch;
+  float acc[4][4];
+  for (int r = 0; r < 4; ++r)
+    for (int q = 0; q < 4; ++q) acc[r][q] = 0.0;
+  for (int l0 = 0; l0 < p.k; l0 += 16) {
+    // neighbouring threads read neighbouring addresses along the axis of stride 1
+    for (int e = tid; e < 1024; e += 256) {
+      int ii, ll;
+      if (sAl == 1) { ii = e / 16; ll = e % 16; } else { ll = e / 64; ii = e % 64; }
+      const int gi = i0 + ii, gl = l0 + ll;
+      As[ll][ii] = (gi < p.m && gl < p.k) ? loadAs(A.a, GEMM_AC, ab + gi * sAi + gl * sAl) : 0.0;
+      int lb2, jj;
+      if (sBj == 1) { lb2 = e / 64; jj = e % 64; } else { jj = e / 16; lb2 = e % 16; }
+      const int gl2 = l0 + lb2, gj = j0 + jj;
+      Bs[lb2][jj] = (gl2 < p.k && gj < p.n) ? loadAs(A.b, GEMM_BC, bb + gl2 * sBl + gj * sBj) : 0.0;
+    }
+    barrier();
+    for (int kk = 0; kk < 16; ++kk) {
+      float av[4], bv[4];
+      for (int r = 0; r < 4; ++r) av[r] = As[kk][ty * 4 + r];
+      for (int q = 0; q < 4; ++q) bv[q] = Bs[kk][tx * 4 + q];
+      for (int r = 0; r < 4; ++r)
+        for (int q = 0; q < 4; ++q) acc[r][q] = fma(av[r], bv[q], acc[r][q]);
+    }
+    barrier();
+  }
+  F32 c = F32(A.c);
+  for (int r = 0; r < 4; ++r)
+    for (int q = 0; q < 4; ++q) {
+      const int gi = i0 + ty * 4 + r, gj = j0 + tx * 4 + q;
+      if (gi < p.m && gj < p.n) {
+        const int co = p.cOffset + bi * p.cBatch + gi * p.cRow + gj;
+        c.v[co] = p.accumulate != 0 ? c.v[co] + acc[r][q] : acc[r][q];
+      }
+    }
+}
+#endif
+
+// --- fused transformer operations (contiguous views) ----------------------
+
+struct RowParams { int rows; int n; int hasWeight; float eps; int xOff; int yOff; int wOff; int gOff; int sOff; };
+
+float rowScale(F32 x, int base, int n, float eps) {
+  float sum = 0.0, comp = 0.0;
+  for (int j = 0; j < n; ++j) {
+    float v = x.v[base + j];
+    float term = v * v - comp;
+    float t = sum + term;
+    comp = (t - sum) - term;
+    sum = t;
+  }
+  return kdiv(1.0, ksqrt(kdiv(sum, float(n)) + eps));
+}
+
+#ifdef K_k_rms_norm
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t y; uint64_t w; RowParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint r = globalId();
+  if (r >= A.count) return;
+  RowParams p = A.p;
+  F32 x = F32(A.x), y = F32(A.y), w = F32(A.w);
+  int base = int(r) * p.n;
+  float s = rowScale(x, p.xOff + base, p.n, p.eps);
+  for (int j = 0; j < p.n; ++j) {
+    float scaled = x.v[p.xOff + base + j] * s;
+    y.v[p.yOff + base + j] = p.hasWeight != 0 ? scaled * w.v[p.wOff + j] : scaled;
+  }
+}
+#endif
+
+#ifdef K_k_rms_scale
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t scale; RowParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint r = globalId();
+  if (r >= A.count) return;
+  RowParams p = A.p;
+  F32(A.scale).v[p.sOff + int(r)] = rowScale(F32(A.x), p.xOff + int(r) * p.n, p.n, p.eps);
+}
+#endif
+
+#ifdef K_k_rms_norm_dx
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t g; uint64_t w; uint64_t dx; RowParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint r = globalId();
+  if (r >= A.count) return;
+  RowParams p = A.p;
+  F32 x = F32(A.x), g = F32(A.g), w = F32(A.w), dx = F32(A.dx);
+  int base = int(r) * p.n;
+  float s = rowScale(x, p.xOff + base, p.n, p.eps);
+  float dot = 0.0, comp = 0.0;
+  for (int j = 0; j < p.n; ++j) {
+    float wj = p.hasWeight != 0 ? w.v[p.wOff + j] : 1.0;
+    float term = g.v[p.gOff + base + j] * wj * x.v[p.xOff + base + j] - comp;
+    float t = dot + term;
+    comp = (t - dot) - term;
+    dot = t;
+  }
+  float coef = kdiv(s * s * s, float(p.n)) * dot;
+  for (int j = 0; j < p.n; ++j) {
+    float wj = p.hasWeight != 0 ? w.v[p.wOff + j] : 1.0;
+    dx.v[p.yOff + base + j] = s * g.v[p.gOff + base + j] * wj - coef * x.v[p.xOff + base + j];
+  }
+}
+#endif
+
+#ifdef K_k_rms_norm_dw
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t g; uint64_t scale; uint64_t dw; RowParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint j = globalId();
+  if (j >= A.count) return;
+  RowParams p = A.p;
+  F32 x = F32(A.x), g = F32(A.g), scale = F32(A.scale);
+  float sum = 0.0, comp = 0.0;
+  for (int r = 0; r < p.rows; ++r) {
+    int at = r * p.n + int(j);
+    float term = g.v[p.gOff + at] * x.v[p.xOff + at] * scale.v[p.sOff + r] - comp;
+    float t = sum + term;
+    comp = (t - sum) - term;
+    sum = t;
+  }
+  F32(A.dw).v[p.yOff + int(j)] = sum;
+}
+#endif
+
+struct RopeParams { int d; int positions; int inverse; int adjacent; int xOff; int cOff; int sOff; int yOff; };
+
+#ifdef K_k_rope
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t cosT; uint64_t sinT; uint64_t y; RopeParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  RopeParams p = A.p;
+  F32 x = F32(A.x), y = F32(A.y);
+  int half_ = p.d / 2;
+  int l = int(gid) / half_, i = int(gid) % half_;
+  int pos = l % p.positions;
+  float c = F32(A.cosT).v[p.cOff + pos * half_ + i];
+  float s = (p.inverse != 0 ? -1.0 : 1.0) * F32(A.sinT).v[p.sOff + pos * half_ + i];
+  int ia = p.adjacent != 0 ? 2 * i : i;
+  int ib = p.adjacent != 0 ? 2 * i + 1 : half_ + i;
+  float a = x.v[p.xOff + l * p.d + ia];
+  float b = x.v[p.xOff + l * p.d + ib];
+  y.v[p.yOff + l * p.d + ia] = a * c - b * s;
+  y.v[p.yOff + l * p.d + ib] = b * c + a * s;
+}
+#endif
+
+struct MaskParams { int rows; int cols; int queryLength; int offset; int window; float fill; int zeroMasked; int xOff; int yOff; };
+
+#ifdef K_k_causal_mask
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t y; MaskParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  MaskParams p = A.p;
+  int c = int(gid % uint(p.cols));
+  int r = int((gid / uint(p.cols)) % uint(p.rows));
+  int q = (r % p.queryLength) + p.offset;
+  bool masked = c > q || (p.window > 0 && c <= q - p.window);
+  F32(A.y).v[p.yOff + int(gid)] = masked ? (p.zeroMasked != 0 ? 0.0 : p.fill) : F32(A.x).v[p.xOff + int(gid)];
+}
+#endif
+
+// --- the chunked cross-entropy --------------------------------------------
+
+struct LossParams { int n; int count; int k; int first; float softcap; float gradScale; int sOff; int tOff; int pOff; int rOff; int dOff; };
+
+float cappedScore(float s, float softcap) {
+  return softcap == 0.0 ? s : softcap * ktanh(kdiv(s, softcap));
+}
+
+#ifdef K_k_ce_chunk
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t scores; uint64_t targets; uint64_t probs; uint64_t state; LossParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint i = globalId();
+  if (i >= A.count) return;
+  LossParams p = A.p;
+  F32 scores = F32(A.scores), probs = F32(A.probs), st = F32(A.state);
+  I32 targets = I32(A.targets);
+  int row = p.sOff + int(i) * p.count;
+  int sb = p.rOff + int(i) * 3;
+  float m = st.v[sb];
+  for (int j = 0; j < p.count; ++j) m = nimMax(m, cappedScore(scores.v[row + j], p.softcap));
+  float s = st.v[sb + 1] * kexp(st.v[sb] - m);
+  for (int j = 0; j < p.count; ++j) s += kexp(cappedScore(scores.v[row + j], p.softcap) - m);
+  st.v[sb] = m;
+  st.v[sb + 1] = s;
+  for (int j = 0; j < p.k; ++j) {
+    int t = targets.v[p.tOff + int(i) * p.k + j];
+    if (t >= p.first && t < p.first + p.count)
+      st.v[sb + 2] += probs.v[p.pOff + int(i) * p.k + j] * cappedScore(scores.v[row + t - p.first], p.softcap);
+  }
+}
+#endif
+
+#ifdef K_k_ce_chunk_backward
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t scores; uint64_t targets; uint64_t probs; uint64_t lse; uint64_t d; LossParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  LossParams p = A.p;
+  F32 scores = F32(A.scores), probs = F32(A.probs);
+  I32 targets = I32(A.targets);
+  int i = int(gid) / p.count, j = int(gid) % p.count;
+  int tg = p.tOff + i * p.k;
+  int pr = p.pOff + i * p.k;
+  float result;
+  if (targets.v[tg] < 0) {
+    result = 0.0;
+  } else {
+    float s = scores.v[p.sOff + int(gid)];
+    float l = F32(A.lse).v[p.rOff + i];
+    if (p.softcap == 0.0) {
+      result = kexp(s - l) * p.gradScale;
+      for (int m = 0; m < p.k; ++m)
+        if (targets.v[tg + m] == p.first + j) result = result - probs.v[pr + m] * p.gradScale;
+    } else {
+      float th = ktanh(kdiv(s, p.softcap));
+      float g = kexp(p.softcap * th - l);
+      for (int m = 0; m < p.k; ++m)
+        if (targets.v[tg + m] == p.first + j) g -= probs.v[pr + m];
+      result = g * p.gradScale * (1.0 - th * th);
+    }
+  }
+  F32(A.d).v[p.dOff + int(gid)] = result;
+}
+#endif
+
+// --- per-head scans (the gated delta rule and the Mamba-2 scan) -----------
+
+// A workgroup takes one head and 32 of its columns; its DELTA_SG groups of 32 threads own the
+// state's rows (row = group + DELTA_SG * r), the 32 lanes the columns. Each thread keeps R
+// entries of the state in registers. A sum over rows (one per column) goes through shared
+// memory and is added in group order (`columnSum`); a sum over columns (one per row) is the
+// butterfly of `kernels.cu`'s warp sum, through shared memory (`laneSum`). Every barrier is
+// reached by the whole workgroup: the callers branch only on uniform values around them.
+#define DELTA_SG 16
+#define DELTA_BLOCK 16   // nim-compute's deltaCheckpointEvery
+#define SSM_BLOCK 64     // nim-compute's ssmCheckpointEvery
+
+struct DeltaParams {
+  int t; int h; int dk; int dv; int gw;
+  int reads; int keep; int final_;
+  int qOff; int kOff; int vOff; int gOff; int bOff; int oOff; int cOff; int fOff;
+};
+struct DeltaGradParams {
+  int t; int h; int dk; int dv; int gw; int groups;
+  int reads; int hasFinal;
+  int dOff; int qOff; int kOff; int vOff; int gOff; int bOff; int cOff; int fOff;
+  int dvOff;
+};
+struct SsmParams {
+  int t; int h; int p; int g; int n; int groups; int keep;
+  int xOff; int dtOff; int aOff; int bOff; int cOff; int yOff; int gyOff; int dxOff;
+};
+
+#if defined(K_DELTA_FORWARD) || defined(K_DELTA_BACKWARD) || defined(K_SSM_FORWARD) || defined(K_SSM_BACKWARD)
+shared float red[DELTA_SG * 32];
+shared float lanes[DELTA_SG * 32];
+
+// `__shfl_xor_sync`'s butterfly over the 32 lanes of the caller's group: v + v[lane ^ o] for
+// o = 16, 8, 4, 2, 1, every lane ending with the same sum in the same order.
+float laneSum(float v) {
+  uint t = gl_LocalInvocationID.x;
+  uint base = t & ~31u, lane = t & 31u;
+  for (uint o = 16u; o > 0u; o >>= 1u) {
+    lanes[t] = v;
+    barrier();
+    v = v + lanes[base + (lane ^ o)];
+    barrier();
+  }
+  return v;
+}
+
+float columnSum(float part, int sg, int lane) {
+  red[sg * 32 + lane] = part;
+  barrier();
+  float acc = 0.0;
+  for (int s = 0; s < DELTA_SG; ++s) acc += red[s * 32 + lane];
+  barrier();
+  return acc;
+}
+#endif
+
+#if defined(K_DELTA_FORWARD) || defined(K_DELTA_BACKWARD)
+void rowValues(F32 g, int gOff, int gw, F32 k, int kOff, int dk, int base, int sg, out float a[R], out float kk[R]) {
+  for (int r = 0; r < R; ++r) {
+    int i = sg + DELTA_SG * r;
+    bool inside = i < dk;
+    a[r] = inside ? kexp(g.v[gOff + base * gw + (gw == 1 ? 0 : i)]) : 0.0;
+    kk[r] = inside ? k.v[kOff + base * dk + i] : 0.0;
+  }
+}
+
+void deltaStep(inout float s[R], float a[R], float kk[R], float v, float beta, int sg, int lane) {
+  float part = 0.0;
+  for (int r = 0; r < R; ++r) part += s[r] * (a[r] * kk[r]);
+  float d = beta * (v - columnSum(part, sg, lane));
+  for (int r = 0; r < R; ++r) s[r] = s[r] * a[r] + kk[r] * d;
+}
+
+void storeColumn(float s[R], F32 dst, int base, int dk, int dv, int j, int sg) {
+  for (int r = 0; r < R; ++r) {
+    int i = sg + DELTA_SG * r;
+    if (i < dk && j < dv) dst.v[base + i * dv + j] = s[r];
+  }
+}
+
+void loadColumn(out float s[R], F32 src, int base, int dk, int dv, int j, int sg) {
+  for (int r = 0; r < R; ++r) {
+    int i = sg + DELTA_SG * r;
+    s[r] = (i < dk && j < dv) ? src.v[base + i * dv + j] : 0.0;
+  }
+}
+#endif
+
+#ifdef K_DELTA_FORWARD
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t q; uint64_t k; uint64_t v; uint64_t g; uint64_t beta; uint64_t o; uint64_t ck; uint64_t fin;
+  DeltaParams p;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  DeltaParams p = A.p;
+  F32 q = F32(A.q), k = F32(A.k), v = F32(A.v), g = F32(A.g), beta = F32(A.beta), o = F32(A.o);
+  F32 ck = F32(A.ck), fin = F32(A.fin);
+  int sg = int(gl_LocalInvocationID.x) / 32, lane = int(gl_LocalInvocationID.x) % 32;
+  int hi = int(gl_WorkGroupID.y);
+  int j = int(gl_WorkGroupID.x) * 32 + lane;
+  bool col = j < p.dv;
+  float s[R];
+  for (int r = 0; r < R; ++r) s[r] = 0.0;
+  int blocks = (p.t + DELTA_BLOCK - 1) / DELTA_BLOCK;
+  for (int t = 0; t < p.t; ++t) {
+    if (p.keep != 0 && t % DELTA_BLOCK == 0)
+      storeColumn(s, ck, p.cOff + (hi * blocks + t / DELTA_BLOCK) * p.dk * p.dv, p.dk, p.dv, j, sg);
+    int base = t * p.h + hi;
+    float a[R], kk[R];
+    rowValues(g, p.gOff, p.gw, k, p.kOff, p.dk, base, sg, a, kk);
+    deltaStep(s, a, kk, col ? v.v[p.vOff + base * p.dv + j] : 0.0, beta.v[p.bOff + base], sg, lane);
+    if (p.reads != 0) {
+      float part = 0.0;
+      for (int r = 0; r < R; ++r) {
+        int i = sg + DELTA_SG * r;
+        part += s[r] * (i < p.dk ? q.v[p.qOff + base * p.dk + i] : 0.0);
+      }
+      float result = columnSum(part, sg, lane);
+      if (sg == 0 && col) o.v[p.oOff + base * p.dv + j] = result;
+    }
+  }
+  if (p.final_ != 0) storeColumn(s, fin, p.fOff + hi * p.dk * p.dv, p.dk, p.dv, j, sg);
+}
+#endif
+
+#ifdef K_DELTA_BACKWARD
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t dOut; uint64_t q; uint64_t k; uint64_t v; uint64_t g; uint64_t beta; uint64_t ck; uint64_t dFinal;
+  uint64_t hist; uint64_t part; uint64_t dv; DeltaGradParams p;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  DeltaGradParams p = A.p;
+  F32 dOut = F32(A.dOut), q = F32(A.q), k = F32(A.k), v = F32(A.v), g = F32(A.g), beta = F32(A.beta);
+  F32 ck = F32(A.ck), dFinal = F32(A.dFinal), hist = F32(A.hist), part = F32(A.part), dvOut = F32(A.dv);
+  int sg = int(gl_LocalInvocationID.x) / 32, lane = int(gl_LocalInvocationID.x) % 32;
+  int grp = int(gl_WorkGroupID.x), hi = int(gl_WorkGroupID.y);
+  int j = grp * 32 + lane;
+  bool col = j < p.dv;
+  int sd = p.dk * p.dv;
+  int rowsPart = p.groups * p.t * p.h * p.dk;
+  int pq = 0, pk = rowsPart, pg = 2 * rowsPart, pb = 3 * rowsPart;
+  int mine = (hi * p.groups + grp) * (DELTA_BLOCK + 1) * p.dk * 32;
+  float ds[R];
+  if (p.hasFinal != 0) loadColumn(ds, dFinal, p.fOff + hi * sd, p.dk, p.dv, j, sg);
+  else {
+    for (int r = 0; r < R; ++r) ds[r] = 0.0;
+  }
+  int blocks = (p.t + DELTA_BLOCK - 1) / DELTA_BLOCK;
+  for (int b = blocks - 1; b >= 0; --b) {
+    int t0 = b * DELTA_BLOCK;
+    int t1 = min(p.t, t0 + DELTA_BLOCK);
+    float s[R];
+    loadColumn(s, ck, p.cOff + (hi * blocks + b) * sd, p.dk, p.dv, j, sg);
+    storeColumn(s, hist, mine, p.dk, 32, lane, sg);
+    for (int t = t0; t < t1; ++t) {
+      int base = t * p.h + hi;
+      float a[R], kk[R];
+      rowValues(g, p.gOff, p.gw, k, p.kOff, p.dk, base, sg, a, kk);
+      deltaStep(s, a, kk, col ? v.v[p.vOff + base * p.dv + j] : 0.0, beta.v[p.bOff + base], sg, lane);
+      storeColumn(s, hist, mine + (t - t0 + 1) * p.dk * 32, p.dk, 32, lane, sg);
+    }
+    for (int t = t1 - 1; t >= t0; --t) {
+      int m = t - t0;
+      int base = t * p.h + hi;
+      float bt = beta.v[p.bOff + base];
+      int sPrev = mine + m * p.dk * 32;
+      int sNow = mine + (m + 1) * p.dk * 32;
+      float a[R], kk[R];
+      rowValues(g, p.gOff, p.gw, k, p.kOff, p.dk, base, sg, a, kk);
+      float vv = col ? v.v[p.vOff + base * p.dv + j] : 0.0;
+      float dO = (p.reads != 0 && col) ? dOut.v[p.dOff + base * p.dv + j] : 0.0;
+      float u = 0.0;
+      for (int r = 0; r < R; ++r) {
+        int i = sg + DELTA_SG * r;
+        if (i < p.dk) u += hist.v[sPrev + i * 32 + lane] * (a[r] * kk[r]);
+      }
+      u = columnSum(u, sg, lane);
+      float d = bt * (vv - u);
+      float dd = 0.0;
+      for (int r = 0; r < R; ++r) {
+        int i = sg + DELTA_SG * r;
+        float qi = (p.reads != 0 && i < p.dk) ? q.v[p.qOff + base * p.dk + i] : 0.0;
+        ds[r] += qi * dO;
+        dd += ds[r] * kk[r];
+      }
+      dd = columnSum(dd, sg, lane);
+      float du = -bt * dd;
+      if (sg == 0 && col) dvOut.v[p.dvOff + base * p.dv + j] = bt * dd;
+      float db = laneSum(col ? dd * (vv - u) : 0.0);
+      if (sg == 0 && lane == 0) part.v[pb + (grp * p.t + t) * p.h + hi] = db;
+      float dgShare = 0.0;
+      for (int r = 0; r < R; ++r) {
+        int i = sg + DELTA_SG * r;
+        bool row = i < p.dk;
+        float sp = row ? hist.v[sPrev + i * 32 + lane] : 0.0;
+        float sn = row ? hist.v[sNow + i * 32 + lane] : 0.0;
+        float dqi = laneSum(sn * dO);
+        float dk1 = laneSum(ds[r] * d);
+        float dk2 = laneSum(sp * du);
+        float dSp = ds[r] + kk[r] * du;
+        float da = laneSum(dSp * sp);
+        ds[r] = a[r] * dSp;
+        int at = ((grp * p.t + t) * p.h + hi) * p.dk + i;
+        if (lane == 0 && row) {
+          part.v[pq + at] = dqi;
+          part.v[pk + at] = dk1 + a[r] * dk2;
+          if (p.gw != 1) part.v[pg + at] = da * a[r];
+        }
+        if (row) dgShare += da * a[r];
+      }
+      if (p.gw == 1) {
+        float total = columnSum(lane == 0 ? dgShare : 0.0, sg, lane);
+        if (sg == 0 && lane == 0) part.v[pg + (grp * p.t + t) * p.h + hi] = total;
+      }
+    }
+  }
+}
+#endif
+
+struct DeltaReduceParams { int t; int h; int dk; int gw; int groups; int reads; int dqOff; int dkOff; int dgOff; int dbOff; };
+
+#ifdef K_k_delta_reduce
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t part; uint64_t dq; uint64_t dk; uint64_t dg; uint64_t dbeta; DeltaReduceParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  DeltaReduceParams p = A.p;
+  F32 part = F32(A.part);
+  int rows = p.t * p.h * p.dk;
+  int rowsPart = p.groups * rows;
+  int e = int(gid);
+  float sq = 0.0, sk = 0.0;
+  for (int grp = 0; grp < p.groups; ++grp) {
+    sq += part.v[grp * rows + e];
+    sk += part.v[rowsPart + grp * rows + e];
+  }
+  if (p.reads != 0) F32(A.dq).v[p.dqOff + e] = sq;
+  F32(A.dk).v[p.dkOff + e] = sk;
+  int gwRows = p.gw == 1 ? p.t * p.h : rows;
+  if (e < gwRows) {
+    float s = 0.0;
+    for (int grp = 0; grp < p.groups; ++grp) s += part.v[2 * rowsPart + grp * gwRows + e];
+    F32(A.dg).v[p.dgOff + e] = s;
+  }
+  if (e < p.t * p.h) {
+    float sb = 0.0;
+    for (int grp = 0; grp < p.groups; ++grp) sb += part.v[3 * rowsPart + grp * p.t * p.h + e];
+    F32(A.dbeta).v[p.dbOff + e] = sb;
+  }
+}
+#endif
+
+#ifdef K_SSM_FORWARD
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t dt; uint64_t a; uint64_t b; uint64_t c; uint64_t y; uint64_t ck; SsmParams q;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  SsmParams q = A.q;
+  F32 x = F32(A.x), dt = F32(A.dt), a = F32(A.a), b = F32(A.b), c = F32(A.c), y = F32(A.y), ck = F32(A.ck);
+  int sg = int(gl_LocalInvocationID.x) / 32, lane = int(gl_LocalInvocationID.x) % 32;
+  int h = int(gl_WorkGroupID.y);
+  int p = int(gl_WorkGroupID.x) * 32 + lane;
+  bool col = p < q.p;
+  int g = h / (q.h / q.g);
+  int blocks = (q.t + SSM_BLOCK - 1) / SSM_BLOCK;
+  float s[R];
+  for (int r = 0; r < R; ++r) s[r] = 0.0;
+  for (int t = 0; t < q.t; ++t) {
+    if (q.keep != 0 && t % SSM_BLOCK == 0) {
+      int dst = ((h * blocks + t / SSM_BLOCK) * q.p) * q.n;
+      for (int r = 0; r < R; ++r) {
+        int n = sg + DELTA_SG * r;
+        if (col && n < q.n) ck.v[dst + p * q.n + n] = s[r];
+      }
+    }
+    float step = dt.v[q.dtOff + t * q.h + h];
+    float decay = kexp(step * a.v[q.aOff + h]);
+    float u = col ? step * x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
+    float part = 0.0;
+    for (int r = 0; r < R; ++r) {
+      int n = sg + DELTA_SG * r;
+      if (n < q.n) {
+        int k = (t * q.g + g) * q.n + n;
+        s[r] = decay * s[r] + u * b.v[q.bOff + k];
+        part += s[r] * c.v[q.cOff + k];
+      }
+    }
+    float result = columnSum(part, sg, lane);
+    if (sg == 0 && col) y.v[q.yOff + (t * q.h + h) * q.p + p] = result;
+  }
+}
+#endif
+
+#ifdef K_SSM_BACKWARD
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t gy; uint64_t x; uint64_t dt; uint64_t a; uint64_t b; uint64_t c; uint64_t ck; uint64_t hist;
+  uint64_t part; uint64_t dx; SsmParams q;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  SsmParams q = A.q;
+  F32 gy = F32(A.gy), x = F32(A.x), dt = F32(A.dt), a = F32(A.a), b = F32(A.b), c = F32(A.c), ck = F32(A.ck);
+  F32 hist = F32(A.hist), part = F32(A.part), dx = F32(A.dx);
+  int sg = int(gl_LocalInvocationID.x) / 32, lane = int(gl_LocalInvocationID.x) % 32;
+  int h = int(gl_WorkGroupID.y), grp = int(gl_WorkGroupID.x);
+  int unit = h * q.groups + grp;
+  int p = grp * 32 + lane;
+  bool col = p < q.p;
+  int g = h / (q.h / q.g);
+  int blocks = (q.t + SSM_BLOCK - 1) / SSM_BLOCK;
+  int units = q.h * q.groups;
+  int pb = unit * q.t * q.n;
+  int pc_ = (units + unit) * q.t * q.n;
+  int pdt = 2 * units * q.t * q.n + unit * q.t;
+  int pa = 2 * units * q.t * q.n + units * q.t + unit;
+  int mine = unit * (SSM_BLOCK + 1) * q.n * 32;
+  float ah = a.v[q.aOff + h];
+  float grad[R];
+  for (int r = 0; r < R; ++r) grad[r] = 0.0;
+  float daAcc = 0.0;
+  for (int blk = blocks - 1; blk >= 0; --blk) {
+    int first = blk * SSM_BLOCK;
+    int last = min(q.t, first + SSM_BLOCK);
+    float s[R];
+    int src = ((h * blocks + blk) * q.p) * q.n;
+    for (int r = 0; r < R; ++r) {
+      int n = sg + DELTA_SG * r;
+      s[r] = (col && n < q.n) ? ck.v[src + p * q.n + n] : 0.0;
+      if (n < q.n) hist.v[mine + n * 32 + lane] = s[r];
+    }
+    for (int t = first; t < last; ++t) {
+      float step = dt.v[q.dtOff + t * q.h + h];
+      float decay = kexp(step * ah);
+      float u = col ? step * x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
+      for (int r = 0; r < R; ++r) {
+        int n = sg + DELTA_SG * r;
+        if (n < q.n) {
+          s[r] = decay * s[r] + u * b.v[q.bOff + (t * q.g + g) * q.n + n];
+          hist.v[mine + ((t - first + 1) * q.n + n) * 32 + lane] = s[r];
+        }
+      }
+    }
+    for (int t = last - 1; t >= first; --t) {
+      int j = t - first + 1;
+      float step = dt.v[q.dtOff + t * q.h + h];
+      float decay = kexp(step * ah);
+      float gv = col ? gy.v[q.gyOff + (t * q.h + h) * q.p + p] : 0.0;
+      float xv = col ? x.v[q.xOff + (t * q.h + h) * q.p + p] : 0.0;
+      float decayPart = 0.0, duPart = 0.0;
+      for (int r = 0; r < R; ++r) {
+        int n = sg + DELTA_SG * r;
+        bool row = n < q.n;
+        int k = (t * q.g + g) * q.n + n;
+        float sNow = row ? hist.v[mine + (j * q.n + n) * 32 + lane] : 0.0;
+        float sPrev = row ? hist.v[mine + ((j - 1) * q.n + n) * 32 + lane] : 0.0;
+        float bn = row ? b.v[q.bOff + k] : 0.0;
+        grad[r] += gv * (row ? c.v[q.cOff + k] : 0.0);
+        float dcn = laneSum(sNow * gv);
+        float dbn = laneSum(grad[r] * step * xv);
+        if (lane == 0 && row) {
+          part.v[pc_ + t * q.n + n] = dcn;
+          part.v[pb + t * q.n + n] = dbn;
+        }
+        decayPart += grad[r] * sPrev;
+        duPart += grad[r] * bn;
+      }
+      float du = columnSum(duPart, sg, lane);
+      float dDecay = laneSum(columnSum(decayPart, sg, lane));
+      if (sg == 0 && col) dx.v[q.dxOff + (t * q.h + h) * q.p + p] = du * step;
+      float ddt = laneSum(col ? du * xv : 0.0) + dDecay * decay * ah;
+      if (sg == 0 && lane == 0) part.v[pdt + t] = ddt;
+      daAcc += dDecay * decay * step;
+      for (int r = 0; r < R; ++r) grad[r] *= decay;
+    }
+  }
+  if (sg == 0 && lane == 0) part.v[pa] = daAcc;
+}
+#endif
+
+struct SsmReduceParams { int t; int h; int g; int n; int groups; int hasDt; int hasA; int hasB; int hasC; int dtOff; int aOff; int bOff; int cOff; };
+
+#ifdef K_k_ssm_reduce_bc
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t part; uint64_t db; uint64_t dc; SsmReduceParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  SsmReduceParams q = A.q;
+  F32 part = F32(A.part);
+  int e = int(gid);
+  int n = e % q.n, g = (e / q.n) % q.g, t = e / (q.n * q.g);
+  int perGroup = q.h / q.g;
+  int units = q.h * q.groups;
+  float sb = 0.0, sc = 0.0;
+  for (int h = g * perGroup; h < (g + 1) * perGroup; ++h)
+    for (int grp = 0; grp < q.groups; ++grp) {
+      int unit = h * q.groups + grp;
+      sb += part.v[(unit * q.t + t) * q.n + n];
+      sc += part.v[((units + unit) * q.t + t) * q.n + n];
+    }
+  if (q.hasB != 0) F32(A.db).v[q.bOff + e] = sb;
+  if (q.hasC != 0) F32(A.dc).v[q.cOff + e] = sc;
+}
+#endif
+
+#ifdef K_k_ssm_reduce_dt
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t part; uint64_t ddt; uint64_t da; SsmReduceParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  SsmReduceParams q = A.q;
+  F32 part = F32(A.part);
+  int e = int(gid);
+  int units = q.h * q.groups;
+  int pdt = 2 * units * q.t * q.n;
+  int pa = pdt + units * q.t;
+  int h = e % q.h, t = e / q.h;
+  float s = 0.0;
+  for (int grp = 0; grp < q.groups; ++grp) s += part.v[pdt + (h * q.groups + grp) * q.t + t];
+  if (q.hasDt != 0) F32(A.ddt).v[q.dtOff + e] = s;
+  if (q.hasA != 0 && t == 0) {
+    float sa = 0.0;
+    for (int grp = 0; grp < q.groups; ++grp) sa += part.v[pa + h * q.groups + grp];
+    F32(A.da).v[q.aOff + h] = sa;
+  }
+}
+#endif
+
+// --- causal depthwise convolution -----------------------------------------
+
+struct ConvParams { int t; int c; int k; int hasDx; int hasDw; int xOff; int wOff; int yOff; int gOff; int dxOff; int dwOff; };
+
+#ifdef K_k_conv1d
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t w; uint64_t y; ConvParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  ConvParams p = A.p;
+  F32 x = F32(A.x), w = F32(A.w);
+  int ti = int(gid) / p.c, ci = int(gid) % p.c;
+  float acc = 0.0;
+  for (int j = 0; j < p.k; ++j) {
+    int src = ti - (p.k - 1) + j;
+    if (src >= 0) acc += w.v[p.wOff + ci * p.k + j] * x.v[p.xOff + src * p.c + ci];
+  }
+  F32(A.y).v[p.yOff + int(gid)] = acc;
+}
+#endif
+
+#ifdef K_k_conv1d_dx
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t g; uint64_t w; uint64_t dx; ConvParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  ConvParams p = A.p;
+  F32 g = F32(A.g), w = F32(A.w);
+  int s = int(gid) / p.c, ci = int(gid) % p.c;
+  float acc = 0.0;
+  for (int j = 0; j < p.k; ++j) {
+    int ti = s + (p.k - 1) - j;
+    if (ti < p.t) acc += g.v[p.gOff + ti * p.c + ci] * w.v[p.wOff + ci * p.k + j];
+  }
+  F32(A.dx).v[p.dxOff + int(gid)] = acc;
+}
+#endif
+
+#ifdef K_k_conv1d_dw
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t g; uint64_t x; uint64_t dw; ConvParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  ConvParams p = A.p;
+  F32 g = F32(A.g), x = F32(A.x);
+  int ci = int(gid) / p.k, j = int(gid) % p.k;
+  float acc = 0.0;
+  for (int ti = 0; ti < p.t; ++ti) {
+    int src = ti - (p.k - 1) + j;
+    if (src >= 0) acc += g.v[p.gOff + ti * p.c + ci] * x.v[p.xOff + src * p.c + ci];
+  }
+  F32(A.dw).v[p.dwOff + int(gid)] = acc;
+}
+#endif
+
+// --- rows by number -------------------------------------------------------
+
+struct RowsParams { int n; int width; int srcCode; int dstCode; int size; int tOff; int iOff; int dOff; };
+
+#ifdef K_k_gather_rows
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t table; uint64_t ids; uint64_t dst; uint64_t drops; RowsParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint gid = globalId();
+  if (gid >= A.count) return;
+  RowsParams p = A.p;
+  int i = int(gid) / p.width, j = int(gid) % p.width;
+  int so = p.tOff + I32(A.ids).v[p.iOff + i] * p.width + j;
+  int dO = p.dOff + int(gid);
+  if (p.srcCode == p.dstCode) {
+    switch (p.size) {
+      case 1: U8(A.dst).v[dO] = U8(A.table).v[so]; break;
+      case 2: U16(A.dst).v[dO] = U16(A.table).v[so]; break;
+      default: U32(A.dst).v[dO] = U32(A.table).v[so]; break;
+    }
+  } else if (isIntCode(p.srcCode)) {
+    int64_t v = loadLong(A.table, p.srcCode, so);
+    if (isIntCode(p.dstCode) && p.dstCode != DT_BOOL) {
+      int64_t lo, hi;
+      intRange(p.dstCode, lo, hi);
+      storeLong(A.dst, p.dstCode, dO, clampLong(v, lo, hi));
+    } else storeFloat(A.dst, p.dstCode, dO, p.dstCode == DT_BOOL ? (v != 0l ? 1.0 : 0.0) : float(v));
+  } else {
+    float v = loadFloat(A.table, p.srcCode, so);
+    noteCast(A.drops, v, p.dstCode);
+    storeFloat(A.dst, p.dstCode, dO, v);
+  }
+}
+#endif
+
+#ifdef K_k_scatter_add_rows
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t src; uint64_t ids; uint64_t dst; RowsParams p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint j = globalId();
+  if (j >= A.count) return;
+  RowsParams p = A.p;
+  F32 src = F32(A.src), dst = F32(A.dst);
+  I32 ids = I32(A.ids);
+  for (int i = 0; i < p.n; ++i) {
+    int at = p.dOff + ids.v[p.iOff + i] * p.width + int(j);
+    dst.v[at] = dst.v[at] + src.v[p.tOff + i * p.width + int(j)];
+  }
+}
+#endif
+
+// --- L2 normalization -----------------------------------------------------
+
+struct L2Params { int n; float eps; int xOff; int gOff; int yOff; };
+
+float rowNorm(F32 x, int base, int n) {
+  float sum = 0.0, comp = 0.0;
+  for (int j = 0; j < n; ++j) {
+    float term = x.v[base + j] * x.v[base + j] - comp;
+    float t = sum + term;
+    comp = (t - sum) - term;
+    sum = t;
+  }
+  return ksqrt(sum);
+}
+
+#ifdef K_k_l2_normalize
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t y; L2Params p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint r = globalId();
+  if (r >= A.count) return;
+  L2Params p = A.p;
+  F32 x = F32(A.x), y = F32(A.y);
+  int base = int(r) * p.n;
+  float d = nimMax(rowNorm(x, p.xOff + base, p.n), p.eps);
+  for (int j = 0; j < p.n; ++j) y.v[p.yOff + base + j] = kdiv(x.v[p.xOff + base + j], d);
+}
+#endif
+
+#ifdef K_k_l2_normalize_backward
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t g; uint64_t dx; L2Params p; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint r = globalId();
+  if (r >= A.count) return;
+  L2Params p = A.p;
+  F32 x = F32(A.x), g = F32(A.g), dx = F32(A.dx);
+  int base = int(r) * p.n;
+  float norm = rowNorm(x, p.xOff + base, p.n);
+  if (norm <= p.eps) {
+    for (int j = 0; j < p.n; ++j) dx.v[p.yOff + base + j] = kdiv(g.v[p.gOff + base + j], p.eps);
+    return;
+  }
+  float dot = 0.0, comp = 0.0;
+  for (int j = 0; j < p.n; ++j) {
+    float term = g.v[p.gOff + base + j] * x.v[p.xOff + base + j] - comp;
+    float t = dot + term;
+    comp = (t - dot) - term;
+    dot = t;
+  }
+  dot = kdiv(dot, norm * norm);
+  for (int j = 0; j < p.n; ++j)
+    dx.v[p.yOff + base + j] = kdiv(g.v[p.gOff + base + j] - x.v[p.xOff + base + j] * dot, norm);
+}
+#endif
+
+// --- the moving average and AdamW -----------------------------------------
+
+struct EmaParams { int t; int d; int xOff; int pOff; int yOff; int gOff; int dxOff; int dpOff; };
+
+#ifdef K_k_ema_scan
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t x; uint64_t p; uint64_t y; EmaParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint j = globalId();
+  if (j >= A.count) return;
+  EmaParams q = A.q;
+  F32 x = F32(A.x), p = F32(A.p), y = F32(A.y);
+  float prev = 0.0;
+  for (int i = 0; i < q.t; ++i) {
+    float pt = p.v[q.pOff + i];
+    prev = pt * x.v[q.xOff + i * q.d + int(j)] + (1.0 - pt) * prev;
+    y.v[q.yOff + i * q.d + int(j)] = prev;
+  }
+}
+#endif
+
+#ifdef K_k_ema_scan_backward
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t gy; uint64_t x; uint64_t p; uint64_t y; uint64_t dx; uint64_t part; EmaParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint j = globalId();
+  if (j >= A.count) return;
+  EmaParams q = A.q;
+  F32 gy = F32(A.gy), x = F32(A.x), p = F32(A.p), y = F32(A.y), dx = F32(A.dx), part = F32(A.part);
+  float carry = 0.0;
+  for (int i = q.t - 1; i >= 0; --i) {
+    float pNext = i + 1 < q.t ? p.v[q.pOff + i + 1] : 0.0;
+    float a = gy.v[q.gOff + i * q.d + int(j)] + (1.0 - pNext) * carry;
+    carry = a;
+    dx.v[q.dxOff + i * q.d + int(j)] = p.v[q.pOff + i] * a;
+    float prev = i > 0 ? y.v[q.yOff + (i - 1) * q.d + int(j)] : 0.0;
+    part.v[i * q.d + int(j)] = a * (x.v[q.xOff + i * q.d + int(j)] - prev);
+  }
+}
+#endif
+
+#ifdef K_k_ema_dp
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t part; uint64_t dp; EmaParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint i = globalId();
+  if (i >= A.count) return;
+  EmaParams q = A.q;
+  F32 part = F32(A.part);
+  float s = 0.0;
+  for (int j = 0; j < q.d; ++j) s += part.v[int(i) * q.d + j];
+  F32(A.dp).v[q.dpOff + int(i)] = s;
+}
+#endif
+
+// c1, c2 (the bias corrections) and rest1, rest2 (1 - beta1, 1 - beta2) are formed on the host
+// in float64 and rounded once: 1.0 - beta2 would cancel.
+struct AdamParams { float lr; float beta1; float beta2; float eps; float wd; float c1; float c2; float rest1; float rest2; int vOff; int mOff; int sOff; int gOff; };
+
+#ifdef K_k_adamw
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Args {
+  uint64_t values; uint64_t m; uint64_t v; uint64_t grad; AdamParams q; uint count;
+};
+layout(push_constant, scalar) uniform PC { Args a; } pc;
+void main() {
+  Args A = pc.a;
+  uint i = globalId();
+  if (i >= A.count) return;
+  AdamParams q = A.q;
+  F32 values = F32(A.values), m = F32(A.m), v = F32(A.v);
+  float g = F32(A.grad).v[q.gOff + int(i)];
+  float mi = q.beta1 * m.v[q.mOff + int(i)] + q.rest1 * g;
+  float vi = q.beta2 * v.v[q.sOff + int(i)] + q.rest2 * g * g;
+  m.v[q.mOff + int(i)] = mi;
+  v.v[q.sOff + int(i)] = vi;
+  float x = values.v[q.vOff + int(i)];
+  float decayed = q.wd == 0.0 ? x : x * (1.0 - q.lr * q.wd);
+  values.v[q.vOff + int(i)] = decayed - q.lr * kdiv(kdiv(mi, q.c1), ksqrt(kdiv(vi, q.c2)) + q.eps);
 }
 #endif
