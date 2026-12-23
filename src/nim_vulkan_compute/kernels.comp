@@ -555,7 +555,7 @@ void main() {
     barrier();
     if (lane < stepSize) sums[lane] += sums[lane+stepSize];
   }
-  if (lane == 0) F32(a.y).v[row] = a.silu != 0 ? sums[0]/(1.0+exp(-sums[0])) : sums[0];
+  if (lane == 0) F32(a.y).v[row] = a.silu != 0 ? kg_div(sums[0], 1.0 + kg_exp(-sums[0])) : sums[0];
 }
 #endif
 
