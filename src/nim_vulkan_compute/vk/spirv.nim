@@ -12,6 +12,7 @@
 ## NVRTC. `fma()` is an instruction of its own (GLSL.std.450 Fma) and stays fused.
 
 import std/[os, strutils, macros]
+import ./rules
 
 const glslc {.strdefine.} = ""
 
@@ -29,34 +30,6 @@ proc findGlslc(): string {.compileTime.} =
   tried.add "glslc on PATH"
   error("nim-vulkan-compute: no glslc to compile the kernels; tried " & tried.join(", ") &
         ". Pass -d:glslc=<path>.")
-
-const
-  opDecorate = 71'u32
-  decorationNoContraction = 42'u32
-  contractible = [129'u32, 131, 133, 136]   ## OpFAdd, OpFSub, OpFMul, OpFDiv
-  # The sections before the annotations (SPIR-V 2.4): capabilities, extensions, imports,
-  # memory model, entry points, execution modes, debug names and sources.
-  beforeAnnotations = [17'u32, 10, 11, 14, 15, 16, 331, 7, 3, 2, 4, 5, 6, 330, 8]
-
-proc noContraction*(words: seq[uint32]): seq[uint32] {.compileTime.} =
-  ## `words` with an `OpDecorate <id> NoContraction` for every result of a contractible
-  ## operation, placed where the annotations begin.
-  doAssert words.len > 5 and words[0] == 0x07230203'u32, "not a SPIR-V module"
-  var ids: seq[uint32]
-  var insertAt = -1
-  var i = 5
-  while i < words.len:
-    let count = int(words[i] shr 16)
-    let op = words[i] and 0xFFFF'u32
-    doAssert count > 0 and i + count <= words.len, "a SPIR-V instruction runs past the module"
-    if insertAt < 0 and op notin beforeAnnotations: insertAt = i
-    if op in contractible: ids.add words[i + 2]
-    i += count
-  doAssert insertAt > 0
-  result = words[0 ..< insertAt]
-  for id in ids:
-    result.add [(3'u32 shl 16) or opDecorate, id, decorationNoContraction]
-  result.add words[insertAt .. ^1]
 
 proc commandsRun(): bool {.compileTime.} =
   ## False under `nim check`, where the compiler runs no command and every gorgeEx gives ""

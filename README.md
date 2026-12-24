@@ -3,6 +3,9 @@
 The Vulkan device of nim-compute: nim-compute's operations on a Vulkan GPU, through the same
 interface (`Backend`) as its CPU, Metal and CUDA devices.
 
+The part below that interface (`vk/api`, `vk/core`, `vk/rules`) is compiled by nimony, too, and
+can be used without nim-compute.
+
 ## Status
 
 - Runs nim-compute's conformance tests on a Pixel 6 (Mali-G78, Android, Vulkan 1.4) and on
@@ -10,7 +13,12 @@ interface (`Backend`) as its CPU, Metal and CUDA devices.
   nim-compute runs on Metal and CUDA only (2026-12-16).
 - `launchKernel` (a kernel from its source at run time) is not supported: the kernels are
   compiled to SPIR-V when the package is built.
-- A GPU without host-visible memory (a discrete GPU) is refused for now.
+- Runs the same tests on Linux with Intel's Iris Xe (Mesa, 2026-12-24), but for the layout
+  test, which needs the Vulkan headers.
+- A GPU without any memory the host can see is refused. A discrete one with such memory
+  works: the backend, IEEE and nim-compute tests pass on an NVIDIA RTX 2000 Ada (Linux, 2026-12-24).
+- After `vk/core` was split off (2026-12-24) the same tests ran on the Pixel 6 and on a
+  Pixel 11 Pro XL (PowerVR C-Series): nothing failed.
 - The older Vulkan wrapper under `src/nim_vulkan_compute/ffi` and the modules on it are not used
   by the device and have still never run on hardware.
 

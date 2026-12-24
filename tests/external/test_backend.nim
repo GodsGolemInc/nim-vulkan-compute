@@ -5,7 +5,7 @@
 import std/[unittest, strutils]
 import compute
 import nim_vulkan_compute/backend
-import nim_vulkan_compute/vk/api
+from nim_vulkan_compute/vk/core import libraryPattern
 import nim_vendor_lib/vendor_lib
 
 let opened = newVulkanDevice()

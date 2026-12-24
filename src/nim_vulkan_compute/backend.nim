@@ -2,7 +2,8 @@
 ## `select` imports this module, under `-d:computeVulkan`; code above compute names the device
 ## "vulkan" and never sees Vulkan.
 ##
-## - The library is opened when the device is (`vk/api`): a build with `-d:computeVulkan`
+## - What Vulkan itself needs is `vk/core`, which nimony programs can use, too.
+## - The library is opened when the device is (`vk/core`): a build with `-d:computeVulkan`
 ##   starts on a machine without Vulkan, and the device then refuses to open with `cekDevice`.
 ## - The kernels are `kernels.comp`, compiled to SPIR-V when the package is built
 ##   (`vk/kernels`); a kernel's pipeline is made the first time it is dispatched and kept. The
@@ -26,12 +27,11 @@
 
 import std/[tables, os]
 import compute/[device, gpu_ops]
-import ./vk/[api, kernels]
+import ./vk/[core, kernels]
 
 const
   arenaBytes = 4 shl 20      ## the argument arena of a device
   argsAlign = 16             ## where each dispatch's arguments start in the arena
-  requiredApi = vkMakeApiVersion(1, 2)
 
 type
   KernelStats* = object
@@ -49,34 +49,19 @@ type
     subgroupSize*: int
     maxWorkGroupCount*: uint32
 
-  Allocation = object
-    buffer, memory: uint64
-    address: uint64            ## the device address the kernels read
-    bytes: int
-
-  Pipeline = object
-    module, pipeline: uint64
+  Built = object
+    pipeline: Pipeline
     localSize: int
 
   VulkanState = ref object of RootObj
-    g: VulkanGlobal
-    inst: VulkanInstanceApi
-    d: VulkanDeviceApi
-    instance, phys, device, queue: pointer
-    family: uint32
-    memoryType: uint32
+    core: Core
     pairPointwise: bool
     info: DeviceInfo
-    allocations: Table[pointer, Allocation]   ## by host address, the buffer's handle
+    allocations: Table[pointer, Memory]       ## by host address, the buffer's handle
     deferred: seq[pointer]                    ## dropped while recorded work may read them
-    cmdPool, fence: uint64
-    cmd: pointer
-    recording: bool
-    arena: Allocation
-    arenaHost: pointer
+    arena: Memory
     arenaUsed: int
-    layout: uint64                            ## the one pipeline layout: an 8-byte push constant
-    pipelines: Table[string, Pipeline]
+    pipelines: Table[string, Built]
     stats: KernelStats
 
   VulkanKernels = object
@@ -89,9 +74,12 @@ proc stateOf(dev: Device): VulkanState {.raises: [].} =
     "vulkan: not a device that newVulkanDevice opened"
   VulkanState(dev.state)
 
-proc check(what: string, res: VkResult): Result[void, ComputeError] =
-  if res == vkSuccess: return ok()
-  err(computeErr(cekBackend, "vulkan " & what & ": VkResult " & $res))
+proc error(s: VulkanState): ComputeError =
+  ## What `core` said when it returned false.
+  computeErr(case s.core.fault
+    of deviceFault: cekDevice
+    of memoryFault: cekOutOfMemory
+    of noFault, kernelFault, callFault, stuckFault: cekBackend, s.core.problem)
 
 proc at(p: pointer, offset: int): pointer {.inline.} =
   ## `offset` bytes past `p`: the one place this module computes an address.
@@ -99,62 +87,25 @@ proc at(p: pointer, offset: int): pointer {.inline.} =
 
 # --- memory ---------------------------------------------------------------
 
-proc allocate(s: VulkanState, bytes: int): Result[(Allocation, pointer), ComputeError] =
-  ## A buffer of `bytes` (at least 1) in the device's memory type, bound, mapped and addressed.
-  var a = Allocation(bytes: max(bytes, 1))
-  var bi = VkBufferCreateInfo(sType: vkStructureTypeBufferCreateInfo, size: uint64(a.bytes),
-    usage: vkBufferUsageStorageBuffer or vkBufferUsageShaderDeviceAddress or
-           vkBufferUsageTransferSrc or vkBufferUsageTransferDst)
-  ? check("createBuffer", s.d.createBuffer(s.device, addr bi, nil, addr a.buffer))
-  var req: VkMemoryRequirements
-  s.d.getBufferMemoryRequirements(s.device, a.buffer, addr req)
-  if (req.memoryTypeBits and (1'u32 shl s.memoryType)) == 0:
-    s.d.destroyBuffer(s.device, a.buffer, nil)
-    return err(computeErr(cekBackend, "vulkan: a buffer cannot live in memory type " & $s.memoryType))
-  var flags = VkMemoryAllocateFlagsInfo(sType: vkStructureTypeMemoryAllocateFlagsInfo,
-                                        flags: vkMemoryAllocateDeviceAddress)
-  var ai = VkMemoryAllocateInfo(sType: vkStructureTypeMemoryAllocateInfo, pNext: addr flags,
-                                allocationSize: req.size, memoryTypeIndex: s.memoryType)
-  let allocated = s.d.allocateMemory(s.device, addr ai, nil, addr a.memory)
-  if allocated != vkSuccess:
-    s.d.destroyBuffer(s.device, a.buffer, nil)
-    return err(computeErr(cekOutOfMemory, "vulkan: cannot allocate " & $bytes & " bytes (VkResult " &
-      $allocated & ")"))
-  var host: pointer
-  let bound = check("bindBufferMemory", s.d.bindBufferMemory(s.device, a.buffer, a.memory, 0))
-  let mapped = if bound.isOk: check("mapMemory", s.d.mapMemory(s.device, a.memory, 0, vkWholeSize, 0, addr host))
-               else: bound
-  if mapped.isErr:
-    s.d.destroyBuffer(s.device, a.buffer, nil)
-    s.d.freeMemory(s.device, a.memory, nil)
-    return err(mapped.error)
-  var di = VkBufferDeviceAddressInfo(sType: vkStructureTypeBufferDeviceAddressInfo, buffer: a.buffer)
-  a.address = s.d.getBufferDeviceAddress(s.device, addr di)
-  ok((a, host))
-
-proc release(s: VulkanState, a: Allocation) =
-  ## The memory is unmapped by freeing it.
-  s.d.destroyBuffer(s.device, a.buffer, nil)
-  s.d.freeMemory(s.device, a.memory, nil)
-
 proc vkAlloc(dev: Device, bytes: int): Result[pointer, ComputeError] {.nimcall, raises: [], gcsafe.} =
   ## Zero-filled. No recorded work can read a new buffer, so the host writes it at once.
   let s = stateOf(dev)
-  let (a, host) = ? allocate(s, bytes)
-  zeroMem(host, a.bytes)
-  s.allocations[host] = a
+  var m: Memory
+  if not s.core.allocate(bytes, m): return err(s.error)
+  zeroMem(m.host, m.bytes)
+  s.allocations[m.host] = m
   s.stats.liveAllocations = s.allocations.len
-  ok(host)
+  ok(m.host)
 
 proc vkFree(dev: Device, handle: pointer, bytes: int) {.nimcall, raises: [], gcsafe.} =
   ## Now, unless recorded work may still read it: then after the next sync.
   let s = stateOf(dev)
-  if s.recording:
+  if s.core.recording:
     s.deferred.add handle
     inc s.stats.deferredFrees
     return
   if handle in s.allocations:
-    s.release(s.allocations.getOrDefault(handle))
+    s.core.release(s.allocations.getOrDefault(handle))
     s.allocations.del handle
   s.stats.liveAllocations = s.allocations.len
 
@@ -164,20 +115,8 @@ proc vkHostPointer(dev: Device, handle: pointer): pointer {.nimcall, raises: [],
 
 proc submitAndWait(s: VulkanState): Result[void, ComputeError] =
   ## The recorded work run to its end, its writes visible to the host; the arena free again.
-  if s.recording:
-    var toHost = VkMemoryBarrier(sType: vkStructureTypeMemoryBarrier, srcAccessMask: vkAccessShaderWrite,
-                                 dstAccessMask: vkAccessHostRead)
-    s.d.cmdPipelineBarrier(s.cmd, vkPipelineStageComputeShader, vkPipelineStageHost, 0, 1, addr toHost,
-                           0, nil, 0, nil)
-    s.recording = false
-    ? check("endCommandBuffer", s.d.endCommandBuffer(s.cmd))
-    var cmd = s.cmd
-    var submit = VkSubmitInfo(sType: vkStructureTypeSubmitInfo, commandBufferCount: 1, pCommandBuffers: addr cmd)
-    ? check("queueSubmit", s.d.queueSubmit(s.queue, 1, addr submit, s.fence))
-    inc s.stats.submits
-    ? check("waitForFences", s.d.waitForFences(s.device, 1, addr s.fence, 1, high(uint64)))
-    ? check("resetFences", s.d.resetFences(s.device, 1, addr s.fence))
-    ? check("resetCommandBuffer", s.d.resetCommandBuffer(s.cmd, 0))
+  if s.core.recording: inc s.stats.submits
+  if not s.core.finish(): return err(s.error)
   s.arenaUsed = 0
   ok()
 
@@ -186,7 +125,7 @@ proc vkSync(dev: Device): Result[void, ComputeError] {.nimcall, raises: [], gcsa
   ? submitAndWait(s)
   for handle in s.deferred:
     if handle in s.allocations:
-      s.release(s.allocations.getOrDefault(handle))
+      s.core.release(s.allocations.getOrDefault(handle))
       s.allocations.del handle
   s.deferred.setLen(0)
   s.stats.liveAllocations = s.allocations.len
@@ -210,37 +149,19 @@ proc vkCopyOut(dev: Device, handle: pointer, offset: int, dst: pointer,
 
 # --- kernels --------------------------------------------------------------
 
-proc pipelineOf(s: VulkanState, kernel: string): Result[Pipeline, ComputeError] =
+proc pipelineOf(s: VulkanState, kernel: string): Result[Built, ComputeError] =
   if kernel in s.pipelines: return ok(s.pipelines.getOrDefault(kernel))
   var found = -1
   for i, k in kernelBinaries:
     if k.name == kernel: found = i
   if found < 0:
     return err(computeErr(cekBackend, "vulkan: no kernel " & kernel))
-  let k = kernelBinaries[found]
-  var p = Pipeline(localSize: k.localSize)
-  var words = k.words
-  var si = VkShaderModuleCreateInfo(sType: vkStructureTypeShaderModuleCreateInfo,
-                                    codeSize: csize_t(words.len * 4), pCode: addr words[0])
-  ? check("createShaderModule " & kernel, s.d.createShaderModule(s.device, addr si, nil, addr p.module))
-  var ci = VkComputePipelineCreateInfo(sType: vkStructureTypeComputePipelineCreateInfo,
-    stage: VkPipelineShaderStageCreateInfo(sType: vkStructureTypePipelineShaderStageCreateInfo,
-                                           stage: int32(vkShaderStageCompute), module: p.module, pName: "main"),
-    layout: s.layout, basePipelineIndex: -1)
-  let made = s.d.createComputePipelines(s.device, 0, 1, addr ci, nil, addr p.pipeline)
-  if made != vkSuccess:
-    s.d.destroyShaderModule(s.device, p.module, nil)
-    return err(computeErr(cekBackend, "vulkan createComputePipelines " & kernel & ": VkResult " & $made))
-  s.pipelines[kernel] = p
+  var b = Built(localSize: kernelBinaries[found].localSize)
+  if not s.core.prepare(kernelBinaries[found].words, b.pipeline):
+    return err(computeErr(cekBackend, s.core.problem & " (" & kernel & ")"))
+  s.pipelines[kernel] = b
   inc s.stats.pipelinesCreated
-  ok(p)
-
-proc record(s: VulkanState): Result[void, ComputeError] =
-  if not s.recording:
-    var bi = VkCommandBufferBeginInfo(sType: vkStructureTypeCommandBufferBeginInfo, flags: vkCommandBufferOneTimeSubmit)
-    ? check("beginCommandBuffer", s.d.beginCommandBuffer(s.cmd, addr bi))
-    s.recording = true
-  ok()
+  ok(b)
 
 func valueAt(offset, size: int): int =
   ## Where a value of `size` bytes goes at or after `offset` in the argument block.
@@ -284,27 +205,19 @@ proc dispatch(_: typedesc[VulkanKernels], dev: Device, kernel: string, buffers: 
     if handle notin s.allocations:
       return err(computeErr(cekBackend, "vulkan: a buffer of " & kernel & " is not this device's"))
     var address = s.allocations.getOrDefault(handle).address
-    copyMem(at(s.arenaHost, pos), addr address, 8)
+    copyMem(at(s.arena.host, pos), addr address, 8)
     pos += 8
   for a in args:
     pos = start + valueAt(pos - start, a[1])
-    if a[1] > 0: copyMem(at(s.arenaHost, pos), a[0], a[1])
+    if a[1] > 0: copyMem(at(s.arena.host, pos), a[0], a[1])
     pos += a[1]
   if group == 0:
     pos = start + valueAt(pos - start, 4)
     var count = uint32(grid[0])
-    copyMem(at(s.arenaHost, pos), addr count, 4)
+    copyMem(at(s.arena.host, pos), addr count, 4)
   s.arenaUsed = (start + bytes + argsAlign - 1) and not (argsAlign - 1)
-  ? record(s)
-  var argsAddress = s.arena.address + uint64(start)
-  s.d.cmdBindPipeline(s.cmd, vkPipelineBindPointCompute, p.pipeline)
-  s.d.cmdPushConstants(s.cmd, s.layout, vkShaderStageCompute, 0, 8, addr argsAddress)
-  s.d.cmdDispatch(s.cmd, uint32(groups[0]), uint32(groups[1]), uint32(groups[2]))
-  # The next dispatch reads what this one wrote.
-  var between = VkMemoryBarrier(sType: vkStructureTypeMemoryBarrier, srcAccessMask: vkAccessShaderWrite,
-                                dstAccessMask: vkAccessShaderRead or vkAccessShaderWrite)
-  s.d.cmdPipelineBarrier(s.cmd, vkPipelineStageComputeShader, vkPipelineStageComputeShader, 0, 1, addr between,
-                         0, nil, 0, nil)
+  if not s.core.record(p.pipeline, s.arena.address + uint64(start), uint32(groups[0]), uint32(groups[1]), uint32(groups[2])):
+    return err(s.error)
   inc s.stats.launches
   markPending(dev)
   ok()
@@ -348,195 +261,12 @@ proc vkGemm(dev: Device, a, b, c: View, transA, transB, accumulate: bool
 
 # --- the device -----------------------------------------------------------
 
-proc nameOf(chars: openArray[char]): string =
-  for c in chars:
-    if c == '\0': break
-    result.add c
-
-proc extensionNames(props: seq[VkExtensionProperties]): seq[string] =
-  for p in props: result.add nameOf(p.extensionName)
-
-proc instanceExtensions(g: VulkanGlobal): seq[string] =
-  var count: uint32
-  if g.enumerateInstanceExtensionProperties(nil, addr count, nil) != vkSuccess or count == 0: return
-  var props = newSeq[VkExtensionProperties](count)
-  if g.enumerateInstanceExtensionProperties(nil, addr count, addr props[0]) != vkSuccess: return
-  extensionNames(props[0 ..< int(count)])
-
-proc deviceExtensions(s: VulkanState, phys: pointer): seq[string] =
-  var count: uint32
-  if s.inst.enumerateDeviceExtensionProperties(phys, nil, addr count, nil) != vkSuccess or count == 0: return
-  var props = newSeq[VkExtensionProperties](count)
-  if s.inst.enumerateDeviceExtensionProperties(phys, nil, addr count, addr props[0]) != vkSuccess: return
-  extensionNames(props[0 ..< int(count)])
-
-type Features = object
-  ## The chain of feature structures the kernels need, linked in place by `link`.
-  base: VkPhysicalDeviceFeatures2
-  address: VkPhysicalDeviceBufferDeviceAddressFeatures
-  scalar: VkPhysicalDeviceScalarBlockLayoutFeatures
-  storage8: VkPhysicalDevice8BitStorageFeatures
-  storage16: VkPhysicalDevice16BitStorageFeatures
-  int8: VkPhysicalDeviceShaderFloat16Int8Features
-
-proc link(f: var Features) =
-  f.base.sType = vkStructureTypePhysicalDeviceFeatures2
-  f.address.sType = vkStructureTypePhysicalDeviceBufferDeviceAddressFeatures
-  f.scalar.sType = vkStructureTypePhysicalDeviceScalarBlockLayoutFeatures
-  f.storage8.sType = vkStructureTypePhysicalDevice8BitStorageFeatures
-  f.storage16.sType = vkStructureTypePhysicalDevice16BitStorageFeatures
-  f.int8.sType = vkStructureTypePhysicalDeviceShaderFloat16Int8Features
-  f.base.pNext = addr f.address
-  f.address.pNext = addr f.scalar
-  f.scalar.pNext = addr f.storage8
-  f.storage8.pNext = addr f.storage16
-  f.storage16.pNext = addr f.int8
-  f.int8.pNext = nil
-
-proc missing(f: Features): seq[string] =
-  ## The features the kernels use that the device lacks.
-  if f.address.bufferDeviceAddress == 0: result.add "bufferDeviceAddress"
-  if f.scalar.scalarBlockLayout == 0: result.add "scalarBlockLayout"
-  if f.storage8.storageBuffer8BitAccess == 0: result.add "storageBuffer8BitAccess"
-  if f.storage16.storageBuffer16BitAccess == 0: result.add "storageBuffer16BitAccess"
-  if f.int8.shaderInt8 == 0: result.add "shaderInt8"
-  if f.base.features.shaderInt16 == 0: result.add "shaderInt16"
-  if f.base.features.shaderInt64 == 0: result.add "shaderInt64"
-
-proc required(f: Features): Features =
-  ## Only the features the kernels use, switched on.
-  result.address.bufferDeviceAddress = 1
-  result.scalar.scalarBlockLayout = 1
-  result.storage8.storageBuffer8BitAccess = 1
-  result.storage16.storageBuffer16BitAccess = 1
-  result.int8.shaderInt8 = 1
-  result.base.features.shaderInt16 = 1
-  result.base.features.shaderInt64 = 1
-
-proc suitability(s: VulkanState, phys: pointer): Result[uint32, string] =
-  ## The compute queue family of `phys`, or why the kernels cannot run on it.
-  var props: VkPhysicalDeviceProperties
-  s.inst.getPhysicalDeviceProperties(phys, addr props)
-  let name = nameOf(props.deviceName)
-  if props.apiVersion < requiredApi:
-    return err(name & " has Vulkan " & $vkApiMajor(props.apiVersion) & "." & $vkApiMinor(props.apiVersion) &
-      ", below 1.2")
-  var f: Features
-  link(f)
-  s.inst.getPhysicalDeviceFeatures2(phys, addr f.base)
-  let lacks = missing(f)
-  if lacks.len > 0:
-    return err(name & " lacks " & $lacks)
-  var nanSafe = VkPhysicalDeviceFloatControlsProperties(sType: vkStructureTypePhysicalDeviceFloatControlsProperties)
-  var props2 = VkPhysicalDeviceProperties2(sType: vkStructureTypePhysicalDeviceProperties2, pNext: addr nanSafe)
-  s.inst.getPhysicalDeviceProperties2(phys, addr props2)
-  if nanSafe.shaderSignedZeroInfNanPreserveFloat32 == 0:
-    return err(name & " does not keep NaN, Inf and signed zeros on request (shaderSignedZeroInfNanPreserveFloat32)")
-  var count: uint32
-  s.inst.getPhysicalDeviceQueueFamilyProperties(phys, addr count, nil)
-  var families = newSeq[VkQueueFamilyProperties](count)
-  if count > 0: s.inst.getPhysicalDeviceQueueFamilyProperties(phys, addr count, addr families[0])
-  for i, fam in families:
-    if (fam.queueFlags and vkQueueComputeBit) != 0 and fam.queueCount > 0:
-      return ok(uint32(i))
-  err(name & " has no compute queue")
-
 proc open(): Result[VulkanState, ComputeError] =
-  let g = openVulkan()
-  if g.isErr:
-    return err(computeErr(cekDevice, g.error))
-  let s = VulkanState(g: g.get)
-  # A portability driver (MoltenVK behind a loader) is listed only when asked for.
-  var instanceExts: seq[string]
-  var flags = 0'u32
-  if "VK_KHR_portability_enumeration" in instanceExtensions(s.g):
-    instanceExts.add "VK_KHR_portability_enumeration"
-    flags = vkInstanceCreateEnumeratePortability
-  var extNames = allocCStringArray(instanceExts)
-  defer: deallocCStringArray(extNames)
-  var app = VkApplicationInfo(sType: vkStructureTypeApplicationInfo, pApplicationName: "nim-vulkan-compute",
-                              pEngineName: "nim-compute", apiVersion: requiredApi)
-  var ii = VkInstanceCreateInfo(sType: vkStructureTypeInstanceCreateInfo, flags: flags, pApplicationInfo: addr app,
-                                enabledExtensionCount: uint32(instanceExts.len), ppEnabledExtensionNames: extNames)
-  let created = s.g.createInstance(addr ii, nil, addr s.instance)
-  if created != vkSuccess:
-    return err(computeErr(cekDevice, "vulkan: vkCreateInstance failed (VkResult " & $created & ")"))
-  let inst = s.g.instanceApi(s.instance)
-  if inst.isErr: return err(computeErr(cekDevice, inst.error))
-  s.inst = inst.get
-  var count: uint32
-  ? check("enumeratePhysicalDevices", s.inst.enumeratePhysicalDevices(s.instance, addr count, nil))
-  if count == 0:
-    return err(computeErr(cekDevice, "vulkan: no physical device"))
-  var physs = newSeq[pointer](count)
-  ? check("enumeratePhysicalDevices", s.inst.enumeratePhysicalDevices(s.instance, addr count, addr physs[0]))
-  var reasons: seq[string]
-  for phys in physs:
-    let family = suitability(s, phys)
-    if family.isOk:
-      s.phys = phys
-      s.family = family.get
-      break
-    reasons.add family.error
-  if s.phys.isNil:
-    return err(computeErr(cekDevice, "vulkan: no device the kernels can run on: " & $reasons))
-  var props: VkPhysicalDeviceProperties
-  s.inst.getPhysicalDeviceProperties(s.phys, addr props)
+  let s = VulkanState()
+  if not s.core.open(narrow = true): return err(s.error)
   s.pairPointwise = getEnv("NIM_VK_POINTWISE") == "pair"
-  s.info = DeviceInfo(name: nameOf(props.deviceName), apiVersion: props.apiVersion,
-                      maxWorkGroupCount: min(props.limits.maxComputeWorkGroupCount[0],
-                        min(props.limits.maxComputeWorkGroupCount[1], props.limits.maxComputeWorkGroupCount[2])))
-  # Memory the host and the kernels both see: device-local first (a GPU on the CPU's memory),
-  # else any host-visible coherent memory. A device without either is not taken (decision 6).
-  var mem: VkPhysicalDeviceMemoryProperties
-  s.inst.getPhysicalDeviceMemoryProperties(s.phys, addr mem)
-  let shared = vkMemoryPropertyHostVisible or vkMemoryPropertyHostCoherent
-  var chosen = -1
-  for want in [shared or vkMemoryPropertyDeviceLocal, shared]:
-    for i in 0 ..< int(mem.memoryTypeCount):
-      if chosen < 0 and (mem.memoryTypes[i].propertyFlags and want) == want: chosen = i
-  if chosen < 0:
-    return err(computeErr(cekDevice, "vulkan: " & s.info.name & " has no memory the host can see"))
-  s.memoryType = uint32(chosen)
-  # The device: one compute queue, the features the kernels use, and VK_KHR_portability_subset
-  # where the driver lists it (the specification requires it to be enabled then).
-  var deviceExts: seq[string]
-  if "VK_KHR_portability_subset" in deviceExtensions(s, s.phys):
-    deviceExts.add "VK_KHR_portability_subset"
-  var devExtNames = allocCStringArray(deviceExts)
-  defer: deallocCStringArray(devExtNames)
-  var have: Features
-  link(have)
-  var want = required(have)
-  link(want)
-  var priority = 1.0'f32
-  var qi = VkDeviceQueueCreateInfo(sType: vkStructureTypeDeviceQueueCreateInfo, queueFamilyIndex: s.family,
-                                   queueCount: 1, pQueuePriorities: addr priority)
-  var di = VkDeviceCreateInfo(sType: vkStructureTypeDeviceCreateInfo, pNext: addr want.base,
-                              queueCreateInfoCount: 1, pQueueCreateInfos: addr qi,
-                              enabledExtensionCount: uint32(deviceExts.len), ppEnabledExtensionNames: devExtNames)
-  let made = s.inst.createDevice(s.phys, addr di, nil, addr s.device)
-  if made != vkSuccess:
-    return err(computeErr(cekDevice, "vulkan: vkCreateDevice on " & s.info.name & " failed (VkResult " & $made & ")"))
-  let d = s.inst.deviceApi(s.device)
-  if d.isErr: return err(computeErr(cekDevice, d.error))
-  s.d = d.get
-  s.d.getDeviceQueue(s.device, s.family, 0, addr s.queue)
-  var pool = VkCommandPoolCreateInfo(sType: vkStructureTypeCommandPoolCreateInfo,
-                                     flags: vkCommandPoolResetCommandBuffer, queueFamilyIndex: s.family)
-  ? check("createCommandPool", s.d.createCommandPool(s.device, addr pool, nil, addr s.cmdPool))
-  var cba = VkCommandBufferAllocateInfo(sType: vkStructureTypeCommandBufferAllocateInfo, commandPool: s.cmdPool,
-                                        commandBufferCount: 1)
-  ? check("allocateCommandBuffers", s.d.allocateCommandBuffers(s.device, addr cba, addr s.cmd))
-  var fi = VkFenceCreateInfo(sType: vkStructureTypeFenceCreateInfo)
-  ? check("createFence", s.d.createFence(s.device, addr fi, nil, addr s.fence))
-  var range = VkPushConstantRange(stageFlags: vkShaderStageCompute, offset: 0, size: 8)
-  var li = VkPipelineLayoutCreateInfo(sType: vkStructureTypePipelineLayoutCreateInfo,
-                                      pushConstantRangeCount: 1, pPushConstantRanges: addr range)
-  ? check("createPipelineLayout", s.d.createPipelineLayout(s.device, addr li, nil, addr s.layout))
-  let (arena, arenaHost) = ? allocate(s, arenaBytes)
-  s.arena = arena
-  s.arenaHost = arenaHost
+  s.info = DeviceInfo(name: s.core.name, apiVersion: s.core.apiVersion, maxWorkGroupCount: s.core.maxWorkGroupCount)
+  if not s.core.allocate(arenaBytes, s.arena): return err(s.error)
   ok(s)
 
 proc newVulkanDevice*(): Result[Device, ComputeError] {.raises: [].} =

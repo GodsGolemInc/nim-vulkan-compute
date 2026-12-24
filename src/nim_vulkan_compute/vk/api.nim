@@ -1,5 +1,6 @@
 ## The Vulkan structures and entry points the compute device uses,
-## opened when the device opens, not when the program starts.
+## opened by `core` when the device opens, not when the program starts. Nim 2 and nimony both
+## compile this file, `core` and `rules`.
 ##
 ## Why not `{.dynlib.}` like `ffi/vulkan.nim`: a `{.dynlib.}` library is loaded at program
 ## start, so a build with `-d:computeVulkan` could not start on a machine without a Vulkan
@@ -12,9 +13,8 @@
 ## the others `uint64`, enums `int32`, flags and `VkBool32` `uint32`.
 ## `tests/external/test_layout.nim` compares every size and field offset with the header.
 
-import std/dynlib
-import results
-import nim_vendor_lib/vendor_lib
+when defined(nimony):
+  {.feature: "lenientnils".}    # nil as in Nim 2, for this module
 
 type
   VkResult* = int32
@@ -466,9 +466,8 @@ func vkApiMajor*(v: uint32): uint32 = v shr 22
 func vkApiMinor*(v: uint32): uint32 = (v shr 12) and 0x3FF'u32
 
 type
-  VkProc = proc () {.cdecl, gcsafe, raises: [].}
-  GetInstanceProcAddr = proc (instance: pointer, name: cstring): VkProc {.cdecl, gcsafe, raises: [].}
-  GetDeviceProcAddr = proc (device: pointer, name: cstring): VkProc {.cdecl, gcsafe, raises: [].}
+  GetInstanceProcAddr = proc (instance: pointer, name: cstring): pointer {.cdecl, gcsafe, raises: [].}
+  GetDeviceProcAddr = proc (device: pointer, name: cstring): pointer {.cdecl, gcsafe, raises: [].}
 
   VulkanGlobal* = object
     ## What the library answers before there is an instance.
@@ -510,6 +509,7 @@ type
                                  layout: ptr uint64): VkResult {.cdecl, gcsafe, raises: [].}
     createComputePipelines*: proc (device: pointer, cache: uint64, count: uint32, infos: ptr VkComputePipelineCreateInfo,
                                    alloc: pointer, pipelines: ptr uint64): VkResult {.cdecl, gcsafe, raises: [].}
+    destroyPipeline*: proc (device: pointer, pipeline: uint64, alloc: pointer) {.cdecl, gcsafe, raises: [].}
     createCommandPool*: proc (device: pointer, info: ptr VkCommandPoolCreateInfo, alloc: pointer,
                               pool: ptr uint64): VkResult {.cdecl, gcsafe, raises: [].}
     allocateCommandBuffers*: proc (device: pointer, info: ptr VkCommandBufferAllocateInfo,
@@ -529,98 +529,3 @@ type
     waitForFences*: proc (device: pointer, count: uint32, fences: ptr uint64, waitAll: uint32,
                           timeout: uint64): VkResult {.cdecl, gcsafe, raises: [].}
     queueSubmit*: proc (queue: pointer, count: uint32, submits: ptr VkSubmitInfo, fence: uint64): VkResult {.cdecl, gcsafe, raises: [].}
-
-const
-  vulkanPattern = systemDynlib("vulkan",
-    # The loader when one is installed, else MoltenVK itself (Homebrew's molten-vk installs no
-    # loader); Homebrew's prefix is not on dlopen's default path on Apple silicon.
-    macosPath = "(libvulkan.1|libMoltenVK|/opt/homebrew/lib/libvulkan.1|/opt/homebrew/lib/libMoltenVK).dylib",
-    # Android ships the loader as libvulkan.so only; other Linux systems version it.
-    linuxName = (when defined(android): "libvulkan.so" else: "libvulkan.so(.1|)"),
-    windowsName = "vulkan-1.dll")
-
-template bindTo(lookup: untyped, owner: pointer, symbol: string, into: untyped) =
-  ## `into` set to the entry point `symbol`, or the enclosing proc returns an error naming it.
-  ## The one cast of this module: an address the library returns, read as the entry point's
-  ## type (nim-cuda-compute's `ffi/loader` does the same).
-  block:
-    let address = lookup(owner, cstring(symbol))
-    if address.isNil:
-      return err("vulkan: no entry point " & symbol)
-    into = cast[typeof(into)](address)
-
-var loaded {.threadvar.}: Result[VulkanGlobal, string]
-var tried {.threadvar.}: bool
-
-proc load(): Result[VulkanGlobal, string] =
-  let lib = loadLibPattern(vulkanPattern)
-  if lib.isNil:
-    return err("vulkan: cannot load " & vulkanPattern)
-  var g: VulkanGlobal
-  bindTo(symAddr, lib, "vkGetInstanceProcAddr", g.getInstanceProcAddr)
-  bindTo(g.getInstanceProcAddr, nil, "vkCreateInstance", g.createInstance)
-  bindTo(g.getInstanceProcAddr, nil, "vkEnumerateInstanceExtensionProperties", g.enumerateInstanceExtensionProperties)
-  ok(g)
-
-proc openVulkan*(): Result[VulkanGlobal, string] {.raises: [].} =
-  ## The library, loaded once per thread; the same answer on later calls. It is never
-  ## unloaded (the device that uses it lives as long as the thread).
-  if not tried:
-    {.cast(raises: []).}:
-      loaded = load()
-    tried = true
-  loaded
-
-proc instanceApi*(g: VulkanGlobal, instance: pointer): Result[VulkanInstanceApi, string] {.raises: [].} =
-  var a: VulkanInstanceApi
-  let gipa = g.getInstanceProcAddr
-  bindTo(gipa, instance, "vkDestroyInstance", a.destroyInstance)
-  bindTo(gipa, instance, "vkEnumeratePhysicalDevices", a.enumeratePhysicalDevices)
-  bindTo(gipa, instance, "vkGetPhysicalDeviceProperties", a.getPhysicalDeviceProperties)
-  bindTo(gipa, instance, "vkGetPhysicalDeviceQueueFamilyProperties", a.getPhysicalDeviceQueueFamilyProperties)
-  bindTo(gipa, instance, "vkGetPhysicalDeviceMemoryProperties", a.getPhysicalDeviceMemoryProperties)
-  bindTo(gipa, instance, "vkGetPhysicalDeviceFeatures2", a.getPhysicalDeviceFeatures2)
-  bindTo(gipa, instance, "vkGetPhysicalDeviceProperties2", a.getPhysicalDeviceProperties2)
-  bindTo(gipa, instance, "vkEnumerateDeviceExtensionProperties", a.enumerateDeviceExtensionProperties)
-  bindTo(gipa, instance, "vkCreateDevice", a.createDevice)
-  bindTo(gipa, instance, "vkGetDeviceProcAddr", a.getDeviceProcAddr)
-  ok(a)
-
-proc deviceApi*(i: VulkanInstanceApi, device: pointer): Result[VulkanDeviceApi, string] {.raises: [].} =
-  var d: VulkanDeviceApi
-  let gdpa = i.getDeviceProcAddr
-  bindTo(gdpa, device, "vkGetDeviceQueue", d.getDeviceQueue)
-  bindTo(gdpa, device, "vkDeviceWaitIdle", d.deviceWaitIdle)
-  bindTo(gdpa, device, "vkCreateBuffer", d.createBuffer)
-  bindTo(gdpa, device, "vkDestroyBuffer", d.destroyBuffer)
-  bindTo(gdpa, device, "vkGetBufferMemoryRequirements", d.getBufferMemoryRequirements)
-  bindTo(gdpa, device, "vkAllocateMemory", d.allocateMemory)
-  bindTo(gdpa, device, "vkFreeMemory", d.freeMemory)
-  bindTo(gdpa, device, "vkBindBufferMemory", d.bindBufferMemory)
-  bindTo(gdpa, device, "vkMapMemory", d.mapMemory)
-  # Core in Vulkan 1.2; a 1.1 device with VK_KHR_buffer_device_address names it with the suffix.
-  let addressName = if gdpa(device, "vkGetBufferDeviceAddress").isNil: "vkGetBufferDeviceAddressKHR"
-                    else: "vkGetBufferDeviceAddress"
-  bindTo(gdpa, device, addressName, d.getBufferDeviceAddress)
-  bindTo(gdpa, device, "vkCreateShaderModule", d.createShaderModule)
-  bindTo(gdpa, device, "vkDestroyShaderModule", d.destroyShaderModule)
-  bindTo(gdpa, device, "vkCreatePipelineLayout", d.createPipelineLayout)
-  bindTo(gdpa, device, "vkCreateComputePipelines", d.createComputePipelines)
-  bindTo(gdpa, device, "vkCreateCommandPool", d.createCommandPool)
-  bindTo(gdpa, device, "vkAllocateCommandBuffers", d.allocateCommandBuffers)
-  bindTo(gdpa, device, "vkBeginCommandBuffer", d.beginCommandBuffer)
-  bindTo(gdpa, device, "vkEndCommandBuffer", d.endCommandBuffer)
-  bindTo(gdpa, device, "vkResetCommandBuffer", d.resetCommandBuffer)
-  bindTo(gdpa, device, "vkCmdBindPipeline", d.cmdBindPipeline)
-  bindTo(gdpa, device, "vkCmdPushConstants", d.cmdPushConstants)
-  bindTo(gdpa, device, "vkCmdDispatch", d.cmdDispatch)
-  bindTo(gdpa, device, "vkCmdPipelineBarrier", d.cmdPipelineBarrier)
-  bindTo(gdpa, device, "vkCreateFence", d.createFence)
-  bindTo(gdpa, device, "vkResetFences", d.resetFences)
-  bindTo(gdpa, device, "vkWaitForFences", d.waitForFences)
-  bindTo(gdpa, device, "vkQueueSubmit", d.queueSubmit)
-  ok(d)
-
-proc libraryPattern*(): string {.raises: [].} =
-  ## The names tried, for messages and for the test that they come from `systemDynlib`.
-  vulkanPattern
